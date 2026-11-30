@@ -1,0 +1,110 @@
+<div
+  id="kiosks-table-container"
+  hx-get="/partials/kiosks"
+  hx-trigger="every 15s, overridesChanged from:body"
+  hx-swap="outerHTML"
+>
+  <div style="display: flex; gap: 0.6rem; margin-bottom: 0.85rem; flex-wrap: wrap;">
+    <span class="badge badge-online">{{ online_count }} Online</span>
+    <span class="badge badge-offline">{{ offline_count }} Offline</span>
+    <span class="muted" style="align-self: center;">{{ kiosks|length }} total kiosk{{ "" if kiosks|length == 1 else "s" }}</span>
+  </div>
+
+  {% if kiosks %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Kiosk</th>
+            <th>Status</th>
+            <th>Current URL</th>
+            <th>Shutdown Today</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for k in kiosks %}
+            <tr>
+              <td>
+                <strong>{{ k.name }}</strong><br>
+                <code>{{ k.id }}</code>
+                {% if k.js_hash %}
+                  <span class="badge badge-info" title="Custom JS active (hash: {{ k.js_hash }})">JS</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if k.is_online %}
+                  <span class="badge badge-online">Online</span>
+                {% else %}
+                  <span class="badge badge-offline">Offline</span>
+                {% endif %}
+                {% if k.pending_command %}
+                  <span class="badge badge-pending">Queued: {{ k.pending_command }}</span>
+                {% endif %}
+                <div class="muted" style="margin-top: 0.25rem; font-size: 0.78rem;">
+                  {{ k.last_seen_display }}
+                  {% if k.last_status and k.last_status != "ok" %}
+                    · <strong>{{ k.last_status }}</strong>
+                  {% endif %}
+                </div>
+              </td>
+              <td class="url-cell">
+                {% if k.current_url %}
+                  <a href="{{ k.current_url }}" target="_blank" rel="noopener" title="{{ k.current_url }}">{{ k.current_url }}</a>
+                {% else %}
+                  <span class="muted">—</span>
+                {% endif %}
+                {% if k.target_url and k.target_url != k.current_url %}
+                  <div class="muted" style="font-size: 0.78rem;" title="Target: {{ k.target_url }}">
+                    Target: {{ k.target_url }}
+                  </div>
+                {% endif %}
+              </td>
+              <td>
+                <strong>{{ k.shutdown_time_today }}</strong>
+                {% if k.is_overridden %}
+                  <span class="badge badge-info">Override</span>
+                {% endif %}
+                {% if k.default_shutdown_time != k.shutdown_time_today %}
+                  <div class="muted" style="font-size: 0.78rem;">Default: {{ k.default_shutdown_time }}</div>
+                {% endif %}
+              </td>
+              <td>
+                <div class="actions">
+                  <button
+                    type="button"
+                    class="btn"
+                    hx-post="/kiosks/{{ k.id }}/command/reload"
+                    hx-target="#kiosks-table-container"
+                    hx-swap="outerHTML"
+                  >Reload</button>
+                  <button
+                    type="button"
+                    class="btn btn-warn"
+                    hx-post="/kiosks/{{ k.id }}/command/reboot"
+                    hx-target="#kiosks-table-container"
+                    hx-swap="outerHTML"
+                    hx-confirm="Queue a REBOOT for {{ k.name }} ({{ k.id }})?"
+                  >Reboot</button>
+                  <button
+                    type="button"
+                    class="btn btn-danger"
+                    hx-post="/kiosks/{{ k.id }}/command/shutdown"
+                    hx-target="#kiosks-table-container"
+                    hx-swap="outerHTML"
+                    hx-confirm="Queue a SHUTDOWN for {{ k.name }} ({{ k.id }})?"
+                  >Shutdown</button>
+                  <a class="btn btn-primary" href="/kiosks/{{ k.id }}/edit">Edit</a>
+                </div>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="muted" style="margin: 0.5rem 0 0;">
+      No kiosks registered yet. Kiosks will appear automatically after their first heartbeat, or use <strong>+ Add Kiosk</strong> above.
+    </p>
+  {% endif %}
+</div>

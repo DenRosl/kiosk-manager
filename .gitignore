@@ -1,0 +1,23 @@
+# Secrets & environment variables
+.env
+.env.*
+!.env.example
+
+# Kiosk agent runtime state
+local_state.json
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local SQLite databases (if testing locally)
+*.db
+*.sqlite3
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

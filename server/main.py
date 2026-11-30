@@ -1,0 +1,502 @@
+"""FastAPI central server for Kiosk Manager."""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote_plus
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
+
+from database import (
+    DEFAULT_SHUTDOWN_TIME,
+    VALID_COMMANDS,
+    add_schedule_override,
+    create_kiosk,
+    delete_kiosk,
+    delete_schedule_override,
+    get_client,
+    get_kiosk,
+    get_today_date_str,
+    get_today_overrides_map,
+    init_db,
+    list_kiosks,
+    list_schedule_overrides,
+    queue_command,
+    record_heartbeat_and_pop_command,
+    update_kiosk,
+)
+
+# Load .env from project root (parent of server/) and server/ if present.
+_SERVER_DIR = Path(__file__).resolve().parent
+load_dotenv(_SERVER_DIR.parent / ".env")
+load_dotenv(_SERVER_DIR / ".env")
+
+ONLINE_THRESHOLD = timedelta(minutes=3)
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+templates = Jinja2Templates(directory=str(_SERVER_DIR / "templates"))
+basic_auth = HTTPBasic()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize Turso/libSQL client and schema on startup, close cleanly on shutdown."""
+    client = get_client()
+    await init_db(client)
+    app.state.db = client
+    try:
+        yield
+    finally:
+        await client.close()
+
+
+app = FastAPI(
+    title="Kiosk Manager",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+
+# ---------------------------------------------------------------------------
+# Authentication Dependencies
+# ---------------------------------------------------------------------------
+
+
+def verify_agent_api_key(
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> None:
+    """Validate the X-API-Key header against AGENT_API_KEY."""
+    expected_key = os.getenv("AGENT_API_KEY", "").strip()
+    if not expected_key:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server misconfiguration: AGENT_API_KEY is not set.",
+        )
+    if not x_api_key or not secrets.compare_digest(x_api_key, expected_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-API-Key header.",
+        )
+
+
+def verify_admin_auth(
+    credentials: HTTPBasicCredentials = Depends(basic_auth),
+) -> str:
+    """Protect the web dashboard with HTTP Basic Auth using ADMIN_PASSWORD."""
+    expected_password = os.getenv("ADMIN_PASSWORD", "").strip()
+    if not expected_password:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server misconfiguration: ADMIN_PASSWORD is not set.",
+        )
+    if not secrets.compare_digest(credentials.password, expected_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials.",
+            headers={"WWW-Authenticate": 'Basic realm="Kiosk Manager"'},
+        )
+    return credentials.username or "admin"
+
+
+# ---------------------------------------------------------------------------
+# View Helpers
+# ---------------------------------------------------------------------------
+
+
+def _format_last_seen(last_seen: str | None) -> tuple[bool, str]:
+    """Return (is_online, human_readable_last_seen) based on 3-minute online threshold."""
+    if not last_seen:
+        return False, "Never checked in"
+
+    try:
+        seen_dt = datetime.fromisoformat(last_seen)
+        if seen_dt.tzinfo is None:
+            seen_dt = seen_dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False, last_seen
+
+    now = datetime.now(timezone.utc)
+    delta = now - seen_dt
+    is_online = delta < ONLINE_THRESHOLD
+
+    seconds = max(0, int(delta.total_seconds()))
+    if seconds < 60:
+        label = f"{seconds}s ago"
+    elif seconds < 3600:
+        label = f"{seconds // 60}m ago"
+    elif seconds < 86400:
+        label = f"{seconds // 3600}h ago"
+    else:
+        label = f"{seconds // 86400}d ago"
+
+    return is_online, label
+
+
+async def _build_kiosks_context(client) -> dict[str, Any]:
+    """Build template context for the kiosk overview table."""
+    today_date = get_today_date_str()
+    raw_kiosks = await list_kiosks(client)
+    global_override, per_kiosk_overrides = await get_today_overrides_map(client, today_date)
+
+    enriched: list[dict[str, Any]] = []
+    online_count = 0
+
+    for k in raw_kiosks:
+        is_online, last_seen_display = _format_last_seen(k.get("last_seen"))
+        if is_online:
+            online_count += 1
+
+        default_shutdown = k.get("default_shutdown_time") or DEFAULT_SHUTDOWN_TIME
+        if k["id"] in per_kiosk_overrides:
+            shutdown_today = per_kiosk_overrides[k["id"]]
+            is_overridden = True
+        elif global_override is not None:
+            shutdown_today = global_override
+            is_overridden = True
+        else:
+            shutdown_today = default_shutdown
+            is_overridden = False
+
+        enriched.append(
+            {
+                **k,
+                "is_online": is_online,
+                "last_seen_display": last_seen_display,
+                "shutdown_time_today": shutdown_today,
+                "is_overridden": is_overridden,
+            }
+        )
+
+    return {
+        "kiosks": enriched,
+        "online_count": online_count,
+        "offline_count": len(enriched) - online_count,
+        "today_date": today_date,
+    }
+
+
+def _is_htmx(request: Request) -> bool:
+    return request.headers.get("HX-Request", "").lower() == "true"
+
+
+# ---------------------------------------------------------------------------
+# Agent API Models & Endpoints
+# ---------------------------------------------------------------------------
+
+
+class HeartbeatRequest(BaseModel):
+    kiosk_id: str = Field(..., min_length=1, max_length=128)
+    status: str = Field(default="ok", max_length=64)
+    current_url: str = Field(default="", max_length=2048)
+    current_js_hash: str | None = Field(default=None, max_length=64)
+
+
+class HeartbeatResponse(BaseModel):
+    target_url: str
+    js_hash: str | None
+    shutdown_time_today: str
+    command: str | None
+
+
+class ScriptResponse(BaseModel):
+    js_hash: str | None
+    custom_js: str | None
+
+
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    """Health check endpoint for Render."""
+    return {"status": "ok"}
+
+
+@app.post(
+    "/api/heartbeat",
+    response_model=HeartbeatResponse,
+    dependencies=[Depends(verify_agent_api_key)],
+)
+async def agent_heartbeat(
+    payload: HeartbeatRequest,
+    request: Request,
+) -> HeartbeatResponse:
+    """
+    Receive a kiosk heartbeat every 60 seconds, persist status/last_seen,
+    pop any pending command, and return target config without custom_js.
+    """
+    result = await record_heartbeat_and_pop_command(
+        client=request.app.state.db,
+        kiosk_id=payload.kiosk_id.strip(),
+        status=payload.status.strip() or "ok",
+        current_url=payload.current_url.strip(),
+    )
+    return HeartbeatResponse(**result)
+
+
+@app.get(
+    "/api/kiosks/{kiosk_id}/script",
+    response_model=ScriptResponse,
+    dependencies=[Depends(verify_agent_api_key)],
+)
+async def get_kiosk_script(
+    kiosk_id: str,
+    request: Request,
+) -> ScriptResponse:
+    """Return custom_js and js_hash for a kiosk when its local hash is outdated."""
+    kiosk = await get_kiosk(request.app.state.db, kiosk_id.strip())
+    if kiosk is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Kiosk '{kiosk_id}' not found.",
+        )
+    return ScriptResponse(
+        js_hash=kiosk["js_hash"],
+        custom_js=kiosk["custom_js"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Web Dashboard Endpoints (HTTP Basic Auth)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/", response_class=HTMLResponse, dependencies=[Depends(verify_admin_auth)])
+async def dashboard(
+    request: Request,
+    message: str | None = None,
+    error: str | None = None,
+):
+    """Render the main Kiosk Manager dashboard."""
+    client = request.app.state.db
+    context = await _build_kiosks_context(client)
+    context["overrides"] = await list_schedule_overrides(client)
+    context["message"] = message
+    context["error"] = error
+    return templates.TemplateResponse(request, "dashboard.html", context)
+
+
+@app.get(
+    "/partials/kiosks",
+    response_class=HTMLResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+async def kiosks_table_partial(request: Request):
+    """HTMX partial returning the refreshed kiosk overview table."""
+    context = await _build_kiosks_context(request.app.state.db)
+    return templates.TemplateResponse(request, "partials/kiosks_table.html", context)
+
+
+@app.post("/kiosks", dependencies=[Depends(verify_admin_auth)])
+async def add_kiosk_route(
+    request: Request,
+    kiosk_id: str = Form(...),
+    name: str = Form(...),
+    target_url: str = Form(""),
+    default_shutdown_time: str = Form(DEFAULT_SHUTDOWN_TIME),
+):
+    """Create a new kiosk from the dashboard."""
+    clean_id = kiosk_id.strip()
+    clean_name = name.strip()
+    clean_url = target_url.strip()
+    clean_shutdown = default_shutdown_time.strip()
+
+    if not _SLUG_RE.match(clean_id):
+        return RedirectResponse(
+            url=f"/?error={quote_plus('Kiosk ID must contain only letters, numbers, dashes, or underscores.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    if not _TIME_RE.match(clean_shutdown):
+        return RedirectResponse(
+            url=f"/?error={quote_plus('Default shutdown time must be in 24-hour HH:MM format.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    client = request.app.state.db
+    if await get_kiosk(client, clean_id) is not None:
+        return RedirectResponse(
+            url=f"/?error={quote_plus(f'Kiosk ID {clean_id!r} already exists.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    await create_kiosk(
+        client=client,
+        kiosk_id=clean_id,
+        name=clean_name or clean_id,
+        target_url=clean_url,
+        default_shutdown_time=clean_shutdown,
+    )
+    return RedirectResponse(
+        url=f"/?message={quote_plus(f'Added kiosk {clean_name or clean_id}.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@app.get(
+    "/kiosks/{kiosk_id}/edit",
+    response_class=HTMLResponse,
+    dependencies=[Depends(verify_admin_auth)],
+)
+async def edit_kiosk_page(
+    kiosk_id: str,
+    request: Request,
+    error: str | None = None,
+):
+    """Render the edit form for a single kiosk."""
+    kiosk = await get_kiosk(request.app.state.db, kiosk_id.strip())
+    if kiosk is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kiosk not found.")
+    return templates.TemplateResponse(
+        request,
+        "edit_kiosk.html",
+        {"kiosk": kiosk, "error": error},
+    )
+
+
+@app.post("/kiosks/{kiosk_id}/edit", dependencies=[Depends(verify_admin_auth)])
+async def save_kiosk_edits(
+    kiosk_id: str,
+    request: Request,
+    name: str = Form(...),
+    target_url: str = Form(""),
+    default_shutdown_time: str = Form(DEFAULT_SHUTDOWN_TIME),
+    custom_js: str = Form(""),
+):
+    """Persist kiosk edits and automatically recompute js_hash."""
+    clean_id = kiosk_id.strip()
+    clean_shutdown = default_shutdown_time.strip()
+    if not _TIME_RE.match(clean_shutdown):
+        return RedirectResponse(
+            url=f"/kiosks/{clean_id}/edit?error={quote_plus('Shutdown time must be in 24-hour HH:MM format.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    updated = await update_kiosk(
+        client=request.app.state.db,
+        kiosk_id=clean_id,
+        name=name.strip() or clean_id,
+        target_url=target_url.strip(),
+        default_shutdown_time=clean_shutdown,
+        custom_js=custom_js,
+    )
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kiosk not found.")
+
+    return RedirectResponse(
+        url=f"/?message={quote_plus(f'Saved changes for {name.strip() or clean_id}.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@app.post(
+    "/kiosks/{kiosk_id}/command/{command}",
+    dependencies=[Depends(verify_admin_auth)],
+)
+async def trigger_kiosk_command(
+    kiosk_id: str,
+    command: str,
+    request: Request,
+):
+    """Queue a one-shot command (reload, reboot, shutdown) for a kiosk."""
+    clean_cmd = command.strip().lower()
+    if clean_cmd not in VALID_COMMANDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported command '{command}'.",
+        )
+
+    ok = await queue_command(request.app.state.db, kiosk_id.strip(), clean_cmd)
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kiosk not found.")
+
+    if _is_htmx(request):
+        context = await _build_kiosks_context(request.app.state.db)
+        return templates.TemplateResponse(request, "partials/kiosks_table.html", context)
+
+    return RedirectResponse(
+        url=f"/?message={quote_plus(f'Queued {clean_cmd} for {kiosk_id}.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@app.post("/kiosks/{kiosk_id}/delete", dependencies=[Depends(verify_admin_auth)])
+async def delete_kiosk_route(kiosk_id: str, request: Request):
+    """Delete a kiosk and redirect back to the dashboard."""
+    clean_id = kiosk_id.strip()
+    await delete_kiosk(request.app.state.db, clean_id)
+    return RedirectResponse(
+        url=f"/?message={quote_plus(f'Deleted kiosk {clean_id}.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@app.post("/overrides", dependencies=[Depends(verify_admin_auth)])
+async def create_override_route(
+    request: Request,
+    override_date: str = Form(...),
+    shutdown_time: str = Form(...),
+    kiosk_id: str = Form(""),
+):
+    """Add a date-specific shutdown override."""
+    clean_date = override_date.strip()
+    clean_time = shutdown_time.strip()
+    if not _DATE_RE.match(clean_date) or not _TIME_RE.match(clean_time):
+        if _is_htmx(request):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid date (YYYY-MM-DD) or time (HH:MM).",
+            )
+        return RedirectResponse(
+            url=f"/?error={quote_plus('Invalid override date or shutdown time.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    client = request.app.state.db
+    await add_schedule_override(client, clean_date, clean_time, kiosk_id)
+
+    if _is_htmx(request):
+        overrides = await list_schedule_overrides(client)
+        response = templates.TemplateResponse(
+            request,
+            "partials/overrides_list.html",
+            {"overrides": overrides, "today_date": get_today_date_str()},
+        )
+        response.headers["HX-Trigger"] = "overridesChanged"
+        return response
+
+    return RedirectResponse(
+        url=f"/?message={quote_plus(f'Added schedule override for {clean_date}.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@app.post("/overrides/{override_id}/delete", dependencies=[Depends(verify_admin_auth)])
+async def delete_override_route(override_id: int, request: Request):
+    """Delete a schedule override by ID."""
+    client = request.app.state.db
+    await delete_schedule_override(client, override_id)
+
+    if _is_htmx(request):
+        overrides = await list_schedule_overrides(client)
+        response = templates.TemplateResponse(
+            request,
+            "partials/overrides_list.html",
+            {"overrides": overrides, "today_date": get_today_date_str()},
+        )
+        response.headers["HX-Trigger"] = "overridesChanged"
+        return response
+
+    return RedirectResponse(
+        url=f"/?message={quote_plus('Deleted schedule override.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )

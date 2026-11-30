@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+
+{% block title %}Edit {{ kiosk.name }} — Kiosk Manager{% endblock %}
+
+{% block header_meta %}
+  <a href="/" class="btn">&larr; Back to Dashboard</a>
+{% endblock %}
+
+{% block content %}
+  {% if error %}
+    <div class="flash flash-error">{{ error }}</div>
+  {% endif %}
+
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2>Edit Kiosk: {{ kiosk.name }}</h2>
+        <span class="muted">ID: <code>{{ kiosk.id }}</code></span>
+      </div>
+      <div class="muted">
+        JS Hash:
+        {% if kiosk.js_hash %}
+          <code>{{ kiosk.js_hash }}</code>
+        {% else %}
+          <em>None</em>
+        {% endif %}
+      </div>
+    </div>
+
+    <form action="/kiosks/{{ kiosk.id }}/edit" method="post" style="display: flex; flex-direction: column; gap: 1rem;">
+      <div class="form-grid">
+        <div class="field">
+          <label for="name">Display Name</label>
+          <input id="name" name="name" type="text" value="{{ kiosk.name }}" required>
+        </div>
+
+        <div class="field">
+          <label for="default_shutdown_time">Default Shutdown Time (24h HH:MM)</label>
+          <input id="default_shutdown_time" name="default_shutdown_time" type="time" value="{{ kiosk.default_shutdown_time }}" required>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="target_url">Target URL</label>
+        <input id="target_url" name="target_url" type="url" value="{{ kiosk.target_url }}" placeholder="https://www.thinglink.com/scene/12345">
+      </div>
+
+      <div class="field">
+        <label for="custom_js">Custom JavaScript (injected on every page load)</label>
+        <textarea
+          id="custom_js"
+          name="custom_js"
+          class="code-input"
+          placeholder="// Example: hide a banner&#10;document.querySelector('.banner')?.remove();"
+        >{{ kiosk.custom_js or "" }}</textarea>
+        <span class="muted">
+          Saving automatically recalculates the 12-character SHA-256 <code>js_hash</code> (or clears it if empty). Kiosks only download the script when the hash changes.
+        </span>
+      </div>
+
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; padding-top: 0.5rem;">
+        <div style="display: flex; gap: 0.6rem;">
+          <button type="submit" class="btn btn-primary">Save Changes</button>
+          <a href="/" class="btn">Cancel</a>
+        </div>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" style="border-color: #fecaca;">
+    <div class="card-header" style="margin-bottom: 0.5rem;">
+      <div>
+        <h2 style="color: #991b1b;">Danger Zone</h2>
+        <span class="muted">Removing a kiosk deletes its record and kiosk-specific schedule overrides.</span>
+      </div>
+      <form
+        action="/kiosks/{{ kiosk.id }}/delete"
+        method="post"
+        onsubmit="return confirm('Permanently delete kiosk {{ kiosk.name }} ({{ kiosk.id }})?');"
+      >
+        <button type="submit" class="btn btn-danger">Delete Kiosk</button>
+      </form>
+    </div>
+  </section>
+{% endblock %}
