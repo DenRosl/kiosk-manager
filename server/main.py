@@ -21,6 +21,8 @@ from pydantic import BaseModel, Field
 from database import (
     DEFAULT_SHUTDOWN_TIME,
     VALID_COMMANDS,
+    WEEKDAY_KEYS,
+    WEEKDAY_LABELS,
     add_schedule_override,
     create_kiosk,
     delete_kiosk,
@@ -29,11 +31,16 @@ from database import (
     get_kiosk,
     get_today_date_str,
     get_today_overrides_map,
+    get_today_weekday_key,
+    get_weekly_defaults,
     init_db,
     list_kiosks,
     list_schedule_overrides,
+    parse_weekly_schedule,
     queue_command,
     record_heartbeat_and_pop_command,
+    resolve_shutdown_time,
+    save_weekly_defaults,
     update_kiosk,
 )
 
@@ -148,7 +155,9 @@ def _format_last_seen(last_seen: str | None) -> tuple[bool, str]:
 async def _build_kiosks_context(client) -> dict[str, Any]:
     """Build template context for the kiosk overview table."""
     today_date = get_today_date_str()
+    today_weekday = get_today_weekday_key()
     raw_kiosks = await list_kiosks(client)
+    weekly_defaults = await get_weekly_defaults(client)
     global_override, per_kiosk_overrides = await get_today_overrides_map(client, today_date)
 
     enriched: list[dict[str, Any]] = []
@@ -159,16 +168,13 @@ async def _build_kiosks_context(client) -> dict[str, Any]:
         if is_online:
             online_count += 1
 
-        default_shutdown = k.get("default_shutdown_time") or DEFAULT_SHUTDOWN_TIME
-        if k["id"] in per_kiosk_overrides:
-            shutdown_today = per_kiosk_overrides[k["id"]]
-            is_overridden = True
-        elif global_override is not None:
-            shutdown_today = global_override
-            is_overridden = True
-        else:
-            shutdown_today = default_shutdown
-            is_overridden = False
+        shutdown_today, shutdown_source = resolve_shutdown_time(
+            kiosk=k,
+            weekday_key=today_weekday,
+            weekly_defaults=weekly_defaults,
+            global_override=global_override,
+            per_kiosk_overrides=per_kiosk_overrides,
+        )
 
         enriched.append(
             {
@@ -176,7 +182,7 @@ async def _build_kiosks_context(client) -> dict[str, Any]:
                 "is_online": is_online,
                 "last_seen_display": last_seen_display,
                 "shutdown_time_today": shutdown_today,
-                "is_overridden": is_overridden,
+                "shutdown_source": shutdown_source,
             }
         )
 
@@ -185,6 +191,11 @@ async def _build_kiosks_context(client) -> dict[str, Any]:
         "online_count": online_count,
         "offline_count": len(enriched) - online_count,
         "today_date": today_date,
+        "today_weekday": today_weekday,
+        "today_weekday_label": WEEKDAY_LABELS[today_weekday],
+        "weekly_defaults": weekly_defaults,
+        "weekday_keys": WEEKDAY_KEYS,
+        "weekday_labels": WEEKDAY_LABELS,
     }
 
 
@@ -297,28 +308,42 @@ async def kiosks_table_partial(request: Request):
     return templates.TemplateResponse(request, "partials/kiosks_table.html", context)
 
 
+@app.post("/weekly-schedule", dependencies=[Depends(verify_admin_auth)])
+async def update_weekly_schedule_route(request: Request):
+    """Save the fleet-wide default shutdown time for each day of the week (Mon-Sun)."""
+    form = await request.form()
+    schedule: dict[str, str] = {}
+    for day in WEEKDAY_KEYS:
+        val = str(form.get(day, "")).strip()
+        if not _TIME_RE.match(val):
+            return RedirectResponse(
+                url=f"/?error={quote_plus(f'Invalid time for {WEEKDAY_LABELS[day]} (use 24-hour HH:MM).')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        schedule[day] = val
+
+    await save_weekly_defaults(request.app.state.db, schedule)
+    return RedirectResponse(
+        url=f"/?message={quote_plus('Saved weekly default shutdown schedule.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
 @app.post("/kiosks", dependencies=[Depends(verify_admin_auth)])
 async def add_kiosk_route(
     request: Request,
     kiosk_id: str = Form(...),
     name: str = Form(...),
     target_url: str = Form(""),
-    default_shutdown_time: str = Form(DEFAULT_SHUTDOWN_TIME),
 ):
-    """Create a new kiosk from the dashboard."""
+    """Create a new kiosk from the dashboard (inherits fleet weekly schedule by default)."""
     clean_id = kiosk_id.strip()
     clean_name = name.strip()
     clean_url = target_url.strip()
-    clean_shutdown = default_shutdown_time.strip()
 
     if not _SLUG_RE.match(clean_id):
         return RedirectResponse(
             url=f"/?error={quote_plus('Kiosk ID must contain only letters, numbers, dashes, or underscores.')}",
-            status_code=status.HTTP_303_SEE_OTHER,
-        )
-    if not _TIME_RE.match(clean_shutdown):
-        return RedirectResponse(
-            url=f"/?error={quote_plus('Default shutdown time must be in 24-hour HH:MM format.')}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
@@ -334,7 +359,6 @@ async def add_kiosk_route(
         kiosk_id=clean_id,
         name=clean_name or clean_id,
         target_url=clean_url,
-        default_shutdown_time=clean_shutdown,
     )
     return RedirectResponse(
         url=f"/?message={quote_plus(f'Added kiosk {clean_name or clean_id}.')}",
@@ -353,47 +377,69 @@ async def edit_kiosk_page(
     error: str | None = None,
 ):
     """Render the edit form for a single kiosk."""
-    kiosk = await get_kiosk(request.app.state.db, kiosk_id.strip())
+    client = request.app.state.db
+    kiosk = await get_kiosk(client, kiosk_id.strip())
     if kiosk is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kiosk not found.")
+
+    weekly_defaults = await get_weekly_defaults(client)
+    kiosk_weekly = parse_weekly_schedule(kiosk.get("weekly_shutdown_schedule"))
     return templates.TemplateResponse(
         request,
         "edit_kiosk.html",
-        {"kiosk": kiosk, "error": error},
+        {
+            "kiosk": kiosk,
+            "weekly_defaults": weekly_defaults,
+            "kiosk_weekly": kiosk_weekly,
+            "weekday_keys": WEEKDAY_KEYS,
+            "weekday_labels": WEEKDAY_LABELS,
+            "error": error,
+        },
     )
 
 
 @app.post("/kiosks/{kiosk_id}/edit", dependencies=[Depends(verify_admin_auth)])
-async def save_kiosk_edits(
-    kiosk_id: str,
-    request: Request,
-    name: str = Form(...),
-    target_url: str = Form(""),
-    default_shutdown_time: str = Form(DEFAULT_SHUTDOWN_TIME),
-    custom_js: str = Form(""),
-):
-    """Persist kiosk edits and automatically recompute js_hash."""
+async def save_kiosk_edits(kiosk_id: str, request: Request):
+    """Persist kiosk edits, optional per-weekday shutdown times, and recomputed js_hash."""
     clean_id = kiosk_id.strip()
-    clean_shutdown = default_shutdown_time.strip()
-    if not _TIME_RE.match(clean_shutdown):
+    form = await request.form()
+
+    name = str(form.get("name", "")).strip() or clean_id
+    target_url = str(form.get("target_url", "")).strip()
+    custom_js = str(form.get("custom_js", ""))
+    default_shutdown = str(form.get("default_shutdown_time", "")).strip() or DEFAULT_SHUTDOWN_TIME
+
+    if not _TIME_RE.match(default_shutdown):
         return RedirectResponse(
-            url=f"/kiosks/{clean_id}/edit?error={quote_plus('Shutdown time must be in 24-hour HH:MM format.')}",
+            url=f"/kiosks/{clean_id}/edit?error={quote_plus('Fallback shutdown time must be in 24-hour HH:MM format.')}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+
+    weekly_schedule: dict[str, str | None] = {}
+    for day in WEEKDAY_KEYS:
+        val = str(form.get(f"weekly_{day}", "")).strip()
+        if val:
+            if not _TIME_RE.match(val):
+                return RedirectResponse(
+                    url=f"/kiosks/{clean_id}/edit?error={quote_plus(f'Invalid {WEEKDAY_LABELS[day]} shutdown time (use HH:MM).')}",
+                    status_code=status.HTTP_303_SEE_OTHER,
+                )
+            weekly_schedule[day] = val
 
     updated = await update_kiosk(
         client=request.app.state.db,
         kiosk_id=clean_id,
-        name=name.strip() or clean_id,
-        target_url=target_url.strip(),
-        default_shutdown_time=clean_shutdown,
+        name=name,
+        target_url=target_url,
+        default_shutdown_time=default_shutdown,
         custom_js=custom_js,
+        weekly_schedule=weekly_schedule,
     )
     if not updated:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kiosk not found.")
 
     return RedirectResponse(
-        url=f"/?message={quote_plus(f'Saved changes for {name.strip() or clean_id}.')}",
+        url=f"/?message={quote_plus(f'Saved changes for {name}.')}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
 

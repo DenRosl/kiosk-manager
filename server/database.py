@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 from datetime import datetime, timezone
@@ -22,6 +23,16 @@ load_dotenv(_SERVER_DIR / ".env")
 
 DEFAULT_SHUTDOWN_TIME = "21:00"
 VALID_COMMANDS = frozenset({"reload", "reboot", "shutdown"})
+WEEKDAY_KEYS: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+WEEKDAY_LABELS: dict[str, str] = {
+    "mon": "Monday",
+    "tue": "Tuesday",
+    "wed": "Wednesday",
+    "thu": "Thursday",
+    "fri": "Friday",
+    "sat": "Saturday",
+    "sun": "Sunday",
+}
 LOCAL_FALLBACK_DB_URL = f"file:{(_SERVER_DIR / 'local_kiosk.db').as_posix()}"
 
 
@@ -32,15 +43,55 @@ def compute_js_hash(custom_js: str | None) -> str | None:
     return hashlib.sha256(custom_js.encode("utf-8")).hexdigest()[:12]
 
 
-def get_today_date_str() -> str:
-    """Return today's date as YYYY-MM-DD in the configured timezone (TZ env var) or UTC."""
+def get_local_now() -> datetime:
+    """Return current datetime in the configured TZ env var (or system local time)."""
     tz_name = os.getenv("TZ", "").strip()
     if tz_name:
         try:
-            return datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
+            return datetime.now(ZoneInfo(tz_name))
         except ZoneInfoNotFoundError:
             logger.warning("Invalid TZ '%s'; falling back to system local time.", tz_name)
-    return datetime.now().strftime("%Y-%m-%d")
+    return datetime.now()
+
+
+def get_today_date_str() -> str:
+    """Return today's date as YYYY-MM-DD in the configured timezone."""
+    return get_local_now().strftime("%Y-%m-%d")
+
+
+def get_today_weekday_key() -> str:
+    """Return today's weekday key ('mon'..'sun') in the configured timezone."""
+    return WEEKDAY_KEYS[get_local_now().weekday()]
+
+
+def parse_weekly_schedule(raw: str | None) -> dict[str, str]:
+    """Parse a JSON weekly schedule string into a clean {weekday_key: 'HH:MM'} dict."""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, str] = {}
+    for day in WEEKDAY_KEYS:
+        val = data.get(day)
+        if isinstance(val, str) and val.strip():
+            result[day] = val.strip()
+    return result
+
+
+def serialize_weekly_schedule(schedule: dict[str, str | None] | None) -> str | None:
+    """Serialize a {weekday_key: 'HH:MM'} dict to compact JSON, or None if all empty."""
+    if not schedule:
+        return None
+    cleaned = {
+        day: val.strip()
+        for day in WEEKDAY_KEYS
+        if isinstance((val := schedule.get(day)), str) and val.strip()
+    }
+    return json.dumps(cleaned) if cleaned else None
 
 
 def get_client() -> libsql_client.Client:
@@ -67,7 +118,7 @@ def _rows_to_dicts(result_set: libsql_client.ResultSet) -> list[dict[str, Any]]:
 
 
 async def init_db(client: libsql_client.Client) -> None:
-    """Create required tables and indexes if they do not exist."""
+    """Create required tables/columns/indexes and seed default weekly shutdown times."""
     await client.execute(
         """
         CREATE TABLE IF NOT EXISTS kiosks (
@@ -77,6 +128,7 @@ async def init_db(client: libsql_client.Client) -> None:
             custom_js TEXT,
             js_hash TEXT,
             default_shutdown_time TEXT NOT NULL DEFAULT '21:00',
+            weekly_shutdown_schedule TEXT,
             pending_command TEXT,
             last_seen TEXT,
             last_status TEXT,
@@ -84,6 +136,30 @@ async def init_db(client: libsql_client.Client) -> None:
         )
         """
     )
+
+    # Idempotent upgrade for existing Turso databases created before weekly schedules.
+    pragma_rs = await client.execute("PRAGMA table_info(kiosks)")
+    existing_cols = {row["name"] for row in _rows_to_dicts(pragma_rs)}
+    if "weekly_shutdown_schedule" not in existing_cols:
+        await client.execute("ALTER TABLE kiosks ADD COLUMN weekly_shutdown_schedule TEXT")
+
+    await client.execute(
+        """
+        CREATE TABLE IF NOT EXISTS weekly_defaults (
+            day_of_week TEXT PRIMARY KEY,
+            shutdown_time TEXT NOT NULL
+        )
+        """
+    )
+    for day in WEEKDAY_KEYS:
+        await client.execute(
+            """
+            INSERT OR IGNORE INTO weekly_defaults (day_of_week, shutdown_time)
+            VALUES (?, ?)
+            """,
+            [day, DEFAULT_SHUTDOWN_TIME],
+        )
+
     await client.execute(
         """
         CREATE TABLE IF NOT EXISTS schedule_overrides (
@@ -102,6 +178,63 @@ async def init_db(client: libsql_client.Client) -> None:
     )
 
 
+async def get_weekly_defaults(client: libsql_client.Client) -> dict[str, str]:
+    """Return the fleet-wide default shutdown time for each weekday ('mon'..'sun')."""
+    rs = await client.execute("SELECT day_of_week, shutdown_time FROM weekly_defaults")
+    defaults = {day: DEFAULT_SHUTDOWN_TIME for day in WEEKDAY_KEYS}
+    for row in _rows_to_dicts(rs):
+        day = row["day_of_week"]
+        if day in defaults and row["shutdown_time"]:
+            defaults[day] = row["shutdown_time"]
+    return defaults
+
+
+async def save_weekly_defaults(client: libsql_client.Client, schedule: dict[str, str]) -> None:
+    """Upsert fleet-wide default shutdown times for all 7 days of the week."""
+    for day in WEEKDAY_KEYS:
+        time_val = (schedule.get(day) or DEFAULT_SHUTDOWN_TIME).strip()
+        await client.execute(
+            """
+            INSERT INTO weekly_defaults (day_of_week, shutdown_time)
+            VALUES (?, ?)
+            ON CONFLICT(day_of_week) DO UPDATE SET shutdown_time = excluded.shutdown_time
+            """,
+            [day, time_val],
+        )
+
+
+def resolve_shutdown_time(
+    kiosk: dict[str, Any],
+    weekday_key: str,
+    weekly_defaults: dict[str, str],
+    global_override: str | None,
+    per_kiosk_overrides: dict[str, str],
+) -> tuple[str, str]:
+    """
+    Resolve today's shutdown time and its source label.
+    Priority:
+      1. Kiosk-specific date override
+      2. Fleet-wide date override
+      3. Kiosk-specific weekday schedule
+      4. Fleet-wide weekday default
+      5. Legacy kiosk default_shutdown_time / 21:00
+    """
+    kiosk_id = kiosk["id"]
+    if kiosk_id in per_kiosk_overrides:
+        return per_kiosk_overrides[kiosk_id], "date_override"
+    if global_override is not None:
+        return global_override, "date_override"
+
+    kiosk_weekly = parse_weekly_schedule(kiosk.get("weekly_shutdown_schedule"))
+    if weekday_key in kiosk_weekly:
+        return kiosk_weekly[weekday_key], "kiosk_weekly"
+
+    if weekday_key in weekly_defaults:
+        return weekly_defaults[weekday_key], "fleet_weekly"
+
+    return kiosk.get("default_shutdown_time") or DEFAULT_SHUTDOWN_TIME, "default"
+
+
 async def get_kiosk(client: libsql_client.Client, kiosk_id: str) -> dict[str, Any] | None:
     """Fetch a single kiosk row by ID."""
     rs = await client.execute(
@@ -113,6 +246,7 @@ async def get_kiosk(client: libsql_client.Client, kiosk_id: str) -> dict[str, An
             custom_js,
             js_hash,
             default_shutdown_time,
+            weekly_shutdown_schedule,
             pending_command,
             last_seen,
             last_status,
@@ -126,32 +260,34 @@ async def get_kiosk(client: libsql_client.Client, kiosk_id: str) -> dict[str, An
     return rows[0] if rows else None
 
 
-async def get_shutdown_time_today(
+async def get_today_overrides_map(
     client: libsql_client.Client,
-    kiosk_id: str,
-    default_shutdown_time: str,
     today_str: str | None = None,
-) -> str:
-    """Resolve today's shutdown time: kiosk-specific override > global override > kiosk default."""
+) -> tuple[str | None, dict[str, str]]:
+    """
+    Fetch today's schedule overrides in a single query.
+    Returns (global_override_time_or_None, {kiosk_id: override_time}).
+    """
     date_str = today_str or get_today_date_str()
-
     rs = await client.execute(
         """
-        SELECT shutdown_time, kiosk_id
+        SELECT id, kiosk_id, shutdown_time
         FROM schedule_overrides
         WHERE override_date = ?
-          AND (kiosk_id = ? OR kiosk_id IS NULL)
-        ORDER BY
-            CASE WHEN kiosk_id IS NOT NULL THEN 0 ELSE 1 END,
-            id DESC
-        LIMIT 1
+        ORDER BY id DESC
         """,
-        [date_str, kiosk_id],
+        [date_str],
     )
-    rows = _rows_to_dicts(rs)
-    if rows:
-        return rows[0]["shutdown_time"]
-    return default_shutdown_time or DEFAULT_SHUTDOWN_TIME
+    global_override: str | None = None
+    per_kiosk: dict[str, str] = {}
+    for row in _rows_to_dicts(rs):
+        kid = row["kiosk_id"]
+        if kid is None:
+            if global_override is None:
+                global_override = row["shutdown_time"]
+        elif kid not in per_kiosk:
+            per_kiosk[kid] = row["shutdown_time"]
+    return global_override, per_kiosk
 
 
 async def record_heartbeat_and_pop_command(
@@ -178,25 +314,27 @@ async def record_heartbeat_and_pop_command(
                 custom_js,
                 js_hash,
                 default_shutdown_time,
+                weekly_shutdown_schedule,
                 pending_command,
                 last_seen,
                 last_status,
                 current_url
             )
-            VALUES (?, ?, '', NULL, NULL, ?, NULL, ?, ?, ?)
+            VALUES (?, ?, '', NULL, NULL, ?, NULL, NULL, ?, ?, ?)
             """,
             [kiosk_id, kiosk_id, DEFAULT_SHUTDOWN_TIME, now_iso, status, current_url],
         )
-        target_url = ""
-        js_hash = None
-        default_shutdown = DEFAULT_SHUTDOWN_TIME
+        kiosk = {
+            "id": kiosk_id,
+            "target_url": "",
+            "js_hash": None,
+            "default_shutdown_time": DEFAULT_SHUTDOWN_TIME,
+            "weekly_shutdown_schedule": None,
+            "pending_command": None,
+        }
         command = None
     else:
-        target_url = kiosk["target_url"] or ""
-        js_hash = kiosk["js_hash"]
-        default_shutdown = kiosk["default_shutdown_time"] or DEFAULT_SHUTDOWN_TIME
         command = kiosk["pending_command"]
-
         await client.execute(
             """
             UPDATE kiosks
@@ -209,15 +347,21 @@ async def record_heartbeat_and_pop_command(
             [now_iso, status, current_url, kiosk_id],
         )
 
-    shutdown_time_today = await get_shutdown_time_today(
-        client=client,
-        kiosk_id=kiosk_id,
-        default_shutdown_time=default_shutdown,
+    today_str = get_today_date_str()
+    weekday_key = get_today_weekday_key()
+    weekly_defaults = await get_weekly_defaults(client)
+    global_override, per_kiosk_overrides = await get_today_overrides_map(client, today_str)
+    shutdown_time_today, _source = resolve_shutdown_time(
+        kiosk=kiosk,
+        weekday_key=weekday_key,
+        weekly_defaults=weekly_defaults,
+        global_override=global_override,
+        per_kiosk_overrides=per_kiosk_overrides,
     )
 
     return {
-        "target_url": target_url,
-        "js_hash": js_hash,
+        "target_url": kiosk.get("target_url") or "",
+        "js_hash": kiosk.get("js_hash"),
         "shutdown_time_today": shutdown_time_today,
         "command": command,
     }
@@ -234,6 +378,7 @@ async def list_kiosks(client: libsql_client.Client) -> list[dict[str, Any]]:
             custom_js,
             js_hash,
             default_shutdown_time,
+            weekly_shutdown_schedule,
             pending_command,
             last_seen,
             last_status,
@@ -250,12 +395,14 @@ async def create_kiosk(
     kiosk_id: str,
     name: str,
     target_url: str,
-    default_shutdown_time: str,
+    default_shutdown_time: str = DEFAULT_SHUTDOWN_TIME,
     custom_js: str | None = None,
+    weekly_schedule: dict[str, str | None] | None = None,
 ) -> None:
     """Create a new kiosk entry."""
     clean_js = custom_js if (custom_js and custom_js.strip()) else None
     js_hash = compute_js_hash(clean_js)
+    weekly_json = serialize_weekly_schedule(weekly_schedule)
     await client.execute(
         """
         INSERT INTO kiosks (
@@ -264,9 +411,10 @@ async def create_kiosk(
             target_url,
             custom_js,
             js_hash,
-            default_shutdown_time
+            default_shutdown_time,
+            weekly_shutdown_schedule
         )
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         [
             kiosk_id,
@@ -275,6 +423,7 @@ async def create_kiosk(
             clean_js,
             js_hash,
             default_shutdown_time or DEFAULT_SHUTDOWN_TIME,
+            weekly_json,
         ],
     )
 
@@ -286,14 +435,16 @@ async def update_kiosk(
     target_url: str,
     default_shutdown_time: str,
     custom_js: str | None,
+    weekly_schedule: dict[str, str | None] | None = None,
 ) -> bool:
-    """Update a kiosk's editable fields and recalculate js_hash."""
+    """Update a kiosk's editable fields, weekly schedule overrides, and recalculate js_hash."""
     existing = await get_kiosk(client, kiosk_id)
     if existing is None:
         return False
 
     clean_js = custom_js if (custom_js and custom_js.strip()) else None
     js_hash = compute_js_hash(clean_js)
+    weekly_json = serialize_weekly_schedule(weekly_schedule)
 
     await client.execute(
         """
@@ -301,6 +452,7 @@ async def update_kiosk(
         SET name = ?,
             target_url = ?,
             default_shutdown_time = ?,
+            weekly_shutdown_schedule = ?,
             custom_js = ?,
             js_hash = ?
         WHERE id = ?
@@ -309,6 +461,7 @@ async def update_kiosk(
             name or kiosk_id,
             target_url,
             default_shutdown_time or DEFAULT_SHUTDOWN_TIME,
+            weekly_json,
             clean_js,
             js_hash,
             kiosk_id,
@@ -347,36 +500,6 @@ async def delete_kiosk(client: libsql_client.Client, kiosk_id: str) -> None:
     await client.execute("DELETE FROM kiosks WHERE id = ?", [kiosk_id])
 
 
-async def get_today_overrides_map(
-    client: libsql_client.Client,
-    today_str: str | None = None,
-) -> tuple[str | None, dict[str, str]]:
-    """
-    Fetch today's schedule overrides in a single query.
-    Returns (global_override_time_or_None, {kiosk_id: override_time}).
-    """
-    date_str = today_str or get_today_date_str()
-    rs = await client.execute(
-        """
-        SELECT id, kiosk_id, shutdown_time
-        FROM schedule_overrides
-        WHERE override_date = ?
-        ORDER BY id DESC
-        """,
-        [date_str],
-    )
-    global_override: str | None = None
-    per_kiosk: dict[str, str] = {}
-    for row in _rows_to_dicts(rs):
-        kid = row["kiosk_id"]
-        if kid is None:
-            if global_override is None:
-                global_override = row["shutdown_time"]
-        elif kid not in per_kiosk:
-            per_kiosk[kid] = row["shutdown_time"]
-    return global_override, per_kiosk
-
-
 async def list_schedule_overrides(client: libsql_client.Client) -> list[dict[str, Any]]:
     """Return all schedule overrides ordered by date ascending."""
     rs = await client.execute(
@@ -409,4 +532,3 @@ async def add_schedule_override(
 async def delete_schedule_override(client: libsql_client.Client, override_id: int) -> None:
     """Delete a schedule override by ID."""
     await client.execute("DELETE FROM schedule_overrides WHERE id = ?", [override_id])
-

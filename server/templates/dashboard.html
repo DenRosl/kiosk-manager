@@ -3,7 +3,7 @@
 {% block title %}Dashboard — Kiosk Manager{% endblock %}
 
 {% block header_meta %}
-  Today: <strong>{{ today_date }}</strong>
+  Today: <strong>{{ today_weekday_label }}, {{ today_date }}</strong>
 {% endblock %}
 
 {% block content %}
@@ -35,10 +35,6 @@
             <label for="new-kiosk-url">Target URL</label>
             <input id="new-kiosk-url" name="target_url" type="url" placeholder="https://www.thinglink.com/scene/12345">
           </div>
-          <div class="field">
-            <label for="new-kiosk-shutdown">Default Shutdown</label>
-            <input id="new-kiosk-shutdown" name="default_shutdown_time" type="time" value="21:00" required>
-          </div>
           <div>
             <button type="submit" class="btn btn-primary">Create Kiosk</button>
           </div>
@@ -52,8 +48,36 @@
   <section class="card">
     <div class="card-header">
       <div>
-        <h2>Schedule Overrides</h2>
-        <span class="muted">Override shutdown times for special events (e.g., keep all kiosks on until 22:30).</span>
+        <h2>Weekly Default Shutdown Schedule</h2>
+        <span class="muted">
+          Default daily shutdown time for all kiosks (24h). Individual kiosks can override specific days in their <strong>Edit</strong> page.
+        </span>
+      </div>
+    </div>
+
+    <form action="/weekly-schedule" method="post" style="display: flex; flex-direction: column; gap: 0.9rem;">
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.75rem;">
+        {% for day in weekday_keys %}
+          <div class="field" {% if day == today_weekday %}style="background: #eff6ff; padding: 0.45rem; border-radius: 8px; border: 1px solid #bfdbfe;"{% endif %}>
+            <label for="weekly-{{ day }}">
+              {{ weekday_labels[day] }}
+              {% if day == today_weekday %}<span class="badge badge-info" style="margin-left: 0.25rem;">Today</span>{% endif %}
+            </label>
+            <input id="weekly-{{ day }}" name="{{ day }}" type="time" value="{{ weekly_defaults[day] }}" required>
+          </div>
+        {% endfor %}
+      </div>
+      <div>
+        <button type="submit" class="btn btn-primary">Save Weekly Schedule</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2>Date-Specific Schedule Overrides</h2>
+        <span class="muted">Override shutdown times for special events (e.g., keep all kiosks on until 22:30). Takes priority over weekly schedules.</span>
       </div>
     </div>
 

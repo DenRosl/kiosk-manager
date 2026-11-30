@@ -28,6 +28,8 @@
     </div>
 
     <form action="/kiosks/{{ kiosk.id }}/edit" method="post" style="display: flex; flex-direction: column; gap: 1rem;">
+      <input type="hidden" name="default_shutdown_time" value="{{ kiosk.default_shutdown_time or '21:00' }}">
+
       <div class="form-grid">
         <div class="field">
           <label for="name">Display Name</label>
@@ -35,14 +37,30 @@
         </div>
 
         <div class="field">
-          <label for="default_shutdown_time">Default Shutdown Time (24h HH:MM)</label>
-          <input id="default_shutdown_time" name="default_shutdown_time" type="time" value="{{ kiosk.default_shutdown_time }}" required>
+          <label for="target_url">Target URL</label>
+          <input id="target_url" name="target_url" type="url" value="{{ kiosk.target_url }}" placeholder="https://www.thinglink.com/scene/12345">
         </div>
       </div>
 
-      <div class="field">
-        <label for="target_url">Target URL</label>
-        <input id="target_url" name="target_url" type="url" value="{{ kiosk.target_url }}" placeholder="https://www.thinglink.com/scene/12345">
+      <div class="field" style="padding: 0.9rem; background: #fafbfd; border: 1px solid var(--border); border-radius: 8px;">
+        <label style="margin-bottom: 0.15rem;">Per-Day Shutdown Overrides (Optional)</label>
+        <span class="muted" style="margin-bottom: 0.65rem;">
+          Leave a day blank to inherit the fleet-wide weekly default shown below each box.
+        </span>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.75rem;">
+          {% for day in weekday_keys %}
+            <div class="field">
+              <label for="weekly_{{ day }}">{{ weekday_labels[day] }}</label>
+              <input
+                id="weekly_{{ day }}"
+                name="weekly_{{ day }}"
+                type="time"
+                value="{{ kiosk_weekly.get(day, '') }}"
+              >
+              <span class="muted" style="font-size: 0.75rem;">Fleet: {{ weekly_defaults[day] }}</span>
+            </div>
+          {% endfor %}
+        </div>
       </div>
 
       <div class="field">

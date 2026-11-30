@@ -18,7 +18,7 @@
             <th>Kiosk</th>
             <th>Status</th>
             <th>Current URL</th>
-            <th>Shutdown Today</th>
+            <th>Shutdown Today ({{ today_weekday_label }})</th>
             <th>Actions</th>
           </tr>
         </thead>
@@ -62,11 +62,12 @@
               </td>
               <td>
                 <strong>{{ k.shutdown_time_today }}</strong>
-                {% if k.is_overridden %}
-                  <span class="badge badge-info">Override</span>
-                {% endif %}
-                {% if k.default_shutdown_time != k.shutdown_time_today %}
-                  <div class="muted" style="font-size: 0.78rem;">Default: {{ k.default_shutdown_time }}</div>
+                {% if k.shutdown_source == "date_override" %}
+                  <span class="badge badge-pending">Date Override</span>
+                {% elif k.shutdown_source == "kiosk_weekly" %}
+                  <span class="badge badge-info">Kiosk Schedule</span>
+                {% else %}
+                  <div class="muted" style="font-size: 0.78rem;">{{ today_weekday_label }} default</div>
                 {% endif %}
               </td>
               <td>
