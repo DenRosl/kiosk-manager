@@ -41,6 +41,7 @@ from database import (
     list_schedule_overrides,
     parse_weekly_schedule,
     queue_command,
+    queue_command_all,
     record_heartbeat_and_pop_command,
     resolve_shutdown_time,
     save_weekly_defaults,
@@ -454,6 +455,34 @@ async def save_kiosk_edits(kiosk_id: str, request: Request):
 
     return RedirectResponse(
         url=f"/?message={quote_plus(f'Saved changes for {name}.')}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@app.post(
+    "/kiosks/command-all/{command}",
+    dependencies=[Depends(verify_admin_auth)],
+)
+async def trigger_all_kiosks_command(
+    command: str,
+    request: Request,
+):
+    """Queue a one-shot command (reload, reboot, shutdown) for all kiosks."""
+    clean_cmd = command.strip().lower()
+    if clean_cmd not in VALID_COMMANDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported command '{command}'.",
+        )
+
+    await queue_command_all(request.app.state.db, clean_cmd)
+
+    if _is_htmx(request):
+        context = await _build_kiosks_context(request.app.state.db)
+        return templates.TemplateResponse(request, "partials/kiosks_table.html", context)
+
+    return RedirectResponse(
+        url=f"/?message={quote_plus(f'Queued {clean_cmd} for all kiosks.')}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
 

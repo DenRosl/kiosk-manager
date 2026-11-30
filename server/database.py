@@ -530,6 +530,21 @@ async def queue_command(
     return True
 
 
+async def queue_command_all(client: libsql_client.Client, command: str) -> int:
+    """Queue a one-shot command (reload, reboot, shutdown) for every registered kiosk."""
+    if command not in VALID_COMMANDS:
+        raise ValueError(f"Invalid command: {command}")
+
+    rs = await client.execute(
+        """
+        UPDATE kiosks
+        SET pending_command = ?
+        """,
+        [command],
+    )
+    return int(rs.rows_affected or 0)
+
+
 async def delete_kiosk(client: libsql_client.Client, kiosk_id: str) -> None:
     """Delete a kiosk and any schedule overrides scoped specifically to it."""
     await client.execute("DELETE FROM schedule_overrides WHERE kiosk_id = ?", [kiosk_id])

@@ -20,27 +20,38 @@
         <h2>Kiosk Fleet</h2>
         <span class="muted">Auto-refreshes every 15 seconds. Online = heartbeat within the last 3 minutes.</span>
       </div>
-      <details>
-        <summary>+ Add Kiosk</summary>
-        <form action="/kiosks" method="post" class="form-grid" style="margin-top: 0.85rem; padding-top: 0.85rem; border-top: 1px solid var(--border);">
-          <div class="field">
-            <label for="new-kiosk-id">Kiosk ID (slug)</label>
-            <input id="new-kiosk-id" name="kiosk_id" type="text" placeholder="lobby-east" required pattern="[A-Za-z0-9_-]+" title="Letters, numbers, dashes, and underscores only">
-          </div>
-          <div class="field">
-            <label for="new-kiosk-name">Display Name</label>
-            <input id="new-kiosk-name" name="name" type="text" placeholder="Lobby East" required>
-          </div>
-          <div class="field">
-            <label for="new-kiosk-url">Target URL</label>
-            <input id="new-kiosk-url" name="target_url" type="url" placeholder="https://www.thinglink.com/scene/12345">
-          </div>
-          <div>
-            <button type="submit" class="btn btn-primary">Create Kiosk</button>
-          </div>
-        </form>
-      </details>
+      <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+        <button
+          type="button"
+          class="btn btn-danger-solid"
+          hx-post="/kiosks/command-all/shutdown"
+          hx-target="#kiosks-table-container"
+          hx-swap="outerHTML"
+          hx-confirm="Are you sure you want to queue a SHUTDOWN for ALL kiosks?"
+        >Shutdown All Kiosks</button>
+      </div>
     </div>
+
+    <details style="margin-bottom: 1rem;">
+      <summary>+ Add Kiosk</summary>
+      <form action="/kiosks" method="post" class="form-grid" style="margin-top: 0.85rem; padding-top: 0.85rem; border-top: 1px solid var(--border);">
+        <div class="field">
+          <label for="new-kiosk-id">Kiosk ID (slug)</label>
+          <input id="new-kiosk-id" name="kiosk_id" type="text" placeholder="lobby-east" required pattern="[A-Za-z0-9_-]+" title="Letters, numbers, dashes, and underscores only">
+        </div>
+        <div class="field">
+          <label for="new-kiosk-name">Display Name</label>
+          <input id="new-kiosk-name" name="name" type="text" placeholder="Lobby East" required>
+        </div>
+        <div class="field">
+          <label for="new-kiosk-url">Target URL</label>
+          <input id="new-kiosk-url" name="target_url" type="url" placeholder="https://www.thinglink.com/scene/12345">
+        </div>
+        <div>
+          <button type="submit" class="btn btn-primary">Create Kiosk</button>
+        </div>
+      </form>
+    </details>
 
     {% include "partials/kiosks_table.html" %}
   </section>
