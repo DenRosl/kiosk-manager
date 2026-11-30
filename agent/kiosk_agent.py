@@ -1,0 +1,529 @@
+"""
+Windows Kiosk Agent for Kiosk Manager (v0.1.0 MVP).
+
+Features:
+- Pull-based 60s heartbeat to central server (with 5-30s startup jitter & Render cold-start tolerance)
+- Local config & custom_js cache in local_state.json (atomic writes)
+- Fullscreen Chromium/Edge kiosk mode via Playwright with custom_js injection on every page load
+- Self-healing browser relaunch on crash/close (reports 'browser_error')
+- Offline 30s shutdown fail-safe loop (executes 'shutdown /s /t 30 /f' even if offline)
+- Remote commands: reload, reboot, shutdown
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import queue
+import random
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import requests
+from dotenv import load_dotenv
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import sync_playwright
+
+# ---------------------------------------------------------------------------
+# Configuration & Logging
+# ---------------------------------------------------------------------------
+
+AGENT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = AGENT_DIR.parent
+
+# Load .env from repo root and agent/ (agent/.env overrides root .env if both exist).
+load_dotenv(REPO_ROOT / ".env")
+load_dotenv(AGENT_DIR / ".env", override=True)
+
+SERVER_URL = os.getenv("SERVER_URL", "").strip().rstrip("/")
+KIOSK_ID = os.getenv("KIOSK_ID", "").strip()
+AGENT_API_KEY = os.getenv("AGENT_API_KEY", "").strip()
+
+# Optional tuning via environment variables
+BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "msedge").strip()  # 'msedge', 'chrome', or '' for bundled chromium
+HEARTBEAT_INTERVAL_SEC = int(os.getenv("HEARTBEAT_INTERVAL_SEC", "60"))
+SHUTDOWN_CHECK_INTERVAL_SEC = int(os.getenv("SHUTDOWN_CHECK_INTERVAL_SEC", "30"))
+HTTP_TIMEOUT_SEC = int(os.getenv("HTTP_TIMEOUT_SEC", "20"))
+DRY_RUN_POWER = os.getenv("DRY_RUN_POWER", "").strip().lower() in {"1", "true", "yes"}
+
+STATE_FILE = AGENT_DIR / "local_state.json"
+LOG_FILE = AGENT_DIR / "kiosk_agent.log"
+
+DEFAULT_STATE: dict[str, Any] = {
+    "target_url": "",
+    "js_hash": None,
+    "custom_js": None,
+    "shutdown_time_today": "21:00",
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+    ],
+)
+logger = logging.getLogger("kiosk-agent")
+
+
+# ---------------------------------------------------------------------------
+# Local State Persistence (Atomic JSON Cache)
+# ---------------------------------------------------------------------------
+
+
+class LocalStateStore:
+    """Thread-safe local_state.json store using atomic file replacement."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] = dict(DEFAULT_STATE)
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for key in DEFAULT_STATE:
+                    if key in data:
+                        self._state[key] = data[key]
+            logger.info("Loaded cached state from %s", self._path)
+        except Exception as exc:
+            logger.warning("Failed to read %s (%s); using defaults.", self._path, exc)
+
+    def _save_locked(self) -> None:
+        tmp_path = self._path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self._path)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def update(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lock:
+            changed = False
+            for key, value in kwargs.items():
+                if key in DEFAULT_STATE and self._state.get(key) != value:
+                    self._state[key] = value
+                    changed = True
+            if changed or not self._path.exists():
+                self._save_locked()
+            return dict(self._state)
+
+
+# ---------------------------------------------------------------------------
+# Windows Power Helpers
+# ---------------------------------------------------------------------------
+
+
+def execute_power_command(args: list[str], reason: str) -> None:
+    """Run a Windows shutdown/reboot command (or log it in DRY_RUN_POWER mode)."""
+    cmd_str = " ".join(args)
+    if DRY_RUN_POWER or os.name != "nt":
+        logger.warning("[DRY RUN / NON-WINDOWS] Would execute '%s' (%s)", cmd_str, reason)
+        return
+
+    logger.warning("Executing '%s' (%s)", cmd_str, reason)
+    try:
+        subprocess.run(args, check=False)
+    except Exception as exc:
+        logger.error("Failed to execute '%s': %s", cmd_str, exc)
+
+
+# ---------------------------------------------------------------------------
+# Offline Shutdown Fail-Safe Thread (30s Clock Check)
+# ---------------------------------------------------------------------------
+
+
+def parse_hhmm(value: str | None) -> tuple[int, int] | None:
+    if not value or ":" not in value:
+        return None
+    parts = value.strip().split(":", 1)
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+    except ValueError:
+        pass
+    return None
+
+
+def shutdown_failsafe_loop(state_store: LocalStateStore, stop_event: threading.Event) -> None:
+    """Check local clock every 30s against cached shutdown_time_today, even when offline."""
+    shutdown_triggered = False
+    while not stop_event.is_set():
+        state = state_store.snapshot()
+        parsed = parse_hhmm(state.get("shutdown_time_today"))
+        if parsed and not shutdown_triggered:
+            now = datetime.now()
+            target_hour, target_min = parsed
+            if (now.hour, now.minute) >= (target_hour, target_min):
+                shutdown_triggered = True
+                execute_power_command(
+                    ["shutdown", "/s", "/t", "30", "/f"],
+                    reason=f"scheduled shutdown ({target_hour:02d}:{target_min:02d})",
+                )
+        stop_event.wait(SHUTDOWN_CHECK_INTERVAL_SEC)
+
+
+# ---------------------------------------------------------------------------
+# Heartbeat & Script Sync Thread (60s Loop + Cold-Start Tolerance)
+# ---------------------------------------------------------------------------
+
+
+class RuntimeStatus:
+    """Thread-safe holder for live browser status reported in heartbeats."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._status = "ok"
+        self._current_url = ""
+
+    def set(self, status: str | None = None, current_url: str | None = None) -> None:
+        with self._lock:
+            if status is not None:
+                self._status = status
+            if current_url is not None:
+                self._current_url = current_url
+
+    def get_and_clear_transient_error(self) -> tuple[str, str]:
+        with self._lock:
+            st = self._status
+            url = self._current_url
+            if st == "browser_error":
+                # Report browser_error once on the next heartbeat, then return to ok.
+                self._status = "ok"
+            return st, url
+
+
+def _fetch_script(session: requests.Session, headers: dict[str, str]) -> dict[str, Any] | None:
+    url = f"{SERVER_URL}/api/kiosks/{KIOSK_ID}/script"
+    try:
+        resp = session.get(url, headers=headers, timeout=HTTP_TIMEOUT_SEC)
+        if resp.status_code in (502, 503, 504):
+            logger.warning("Server waking up (%s) while fetching script; will retry next cycle.", resp.status_code)
+            return None
+        resp.raise_for_status()
+        return resp.json()
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        logger.warning("Network error fetching script (%s); will retry next cycle.", exc)
+        return None
+    except requests.RequestException as exc:
+        logger.error("HTTP error fetching script: %s", exc)
+        return None
+
+
+def heartbeat_loop(
+    state_store: LocalStateStore,
+    runtime_status: RuntimeStatus,
+    browser_actions: queue.Queue[str],
+    stop_event: threading.Event,
+) -> None:
+    """Wait random startup jitter (5-30s), then send heartbeats every 60s."""
+    if not SERVER_URL or not KIOSK_ID or not AGENT_API_KEY:
+        logger.error(
+            "SERVER_URL, KIOSK_ID, and AGENT_API_KEY must be set in .env. "
+            "Heartbeat loop disabled; running offline with cached local_state.json."
+        )
+        return
+
+    jitter = random.uniform(5.0, 30.0)
+    logger.info("Waiting %.1fs startup jitter before first heartbeat...", jitter)
+    if stop_event.wait(jitter):
+        return
+
+    session = requests.Session()
+    headers = {"X-API-Key": AGENT_API_KEY}
+    heartbeat_url = f"{SERVER_URL}/api/heartbeat"
+
+    while not stop_event.is_set():
+        cached = state_store.snapshot()
+        status_str, current_url = runtime_status.get_and_clear_transient_error()
+
+        payload = {
+            "kiosk_id": KIOSK_ID,
+            "status": status_str,
+            "current_url": current_url,
+            "current_js_hash": cached.get("js_hash"),
+        }
+
+        try:
+            resp = session.post(heartbeat_url, json=payload, headers=headers, timeout=HTTP_TIMEOUT_SEC)
+            if resp.status_code in (502, 503, 504):
+                logger.warning(
+                    "Server returned %s (likely Render cold start); retrying in %ds.",
+                    resp.status_code,
+                    HEARTBEAT_INTERVAL_SEC,
+                )
+            elif resp.status_code == 401:
+                logger.error("Heartbeat rejected (401 Unauthorized). Check AGENT_API_KEY.")
+            else:
+                resp.raise_for_status()
+                data = resp.json()
+                _handle_heartbeat_response(data, state_store, session, headers, browser_actions)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            logger.warning("Heartbeat network/timeout error (%s); retrying in %ds.", exc, HEARTBEAT_INTERVAL_SEC)
+        except Exception as exc:
+            logger.error("Unexpected heartbeat error: %s", exc)
+
+        stop_event.wait(HEARTBEAT_INTERVAL_SEC)
+
+
+def _handle_heartbeat_response(
+    data: dict[str, Any],
+    state_store: LocalStateStore,
+    session: requests.Session,
+    headers: dict[str, str],
+    browser_actions: queue.Queue[str],
+) -> None:
+    cached = state_store.snapshot()
+    need_navigate = False
+    need_reload = False
+
+    new_target_url = (data.get("target_url") or "").strip()
+    new_shutdown_time = (data.get("shutdown_time_today") or "").strip() or cached["shutdown_time_today"]
+    server_js_hash = data.get("js_hash")
+    command = data.get("command")
+
+    updates: dict[str, Any] = {}
+    if new_shutdown_time != cached.get("shutdown_time_today"):
+        logger.info("Updated shutdown_time_today: %s -> %s", cached.get("shutdown_time_today"), new_shutdown_time)
+        updates["shutdown_time_today"] = new_shutdown_time
+
+    if new_target_url != (cached.get("target_url") or ""):
+        logger.info("Updated target_url: %s -> %s", cached.get("target_url"), new_target_url)
+        updates["target_url"] = new_target_url
+        need_navigate = True
+
+    # Script hash sync: only download custom_js when hash changes.
+    cached_hash = cached.get("js_hash")
+    if server_js_hash is None and cached_hash is not None:
+        logger.info("Clearing cached custom_js (server js_hash is null).")
+        updates["js_hash"] = None
+        updates["custom_js"] = None
+        need_reload = True
+    elif server_js_hash is not None and server_js_hash != cached_hash:
+        logger.info("js_hash changed (%s -> %s); downloading custom_js...", cached_hash, server_js_hash)
+        script_data = _fetch_script(session, headers)
+        if script_data is not None:
+            updates["js_hash"] = script_data.get("js_hash")
+            updates["custom_js"] = script_data.get("custom_js")
+            need_reload = True
+
+    if updates:
+        state_store.update(**updates)
+
+    # Handle one-shot remote commands.
+    if command == "reboot":
+        execute_power_command(["shutdown", "/r", "/t", "5", "/f"], reason="remote reboot command")
+        return
+    if command == "shutdown":
+        execute_power_command(["shutdown", "/s", "/t", "5", "/f"], reason="remote shutdown command")
+        return
+    if command == "reload":
+        logger.info("Received remote reload command.")
+        need_reload = True
+
+    if need_navigate:
+        browser_actions.put("navigate")
+    elif need_reload:
+        browser_actions.put("reload")
+
+
+# ---------------------------------------------------------------------------
+# Browser Controller (Main Thread — Playwright Fullscreen Kiosk)
+# ---------------------------------------------------------------------------
+
+
+def _waiting_page_url() -> str:
+    kiosk_label = KIOSK_ID or "unconfigured"
+    html = (
+        "<!DOCTYPE html><html><body style='margin:0;height:100vh;display:flex;"
+        "align-items:center;justify-content:center;background:#111827;color:#f9fafb;"
+        "font-family:Segoe UI,sans-serif;text-align:center;'>"
+        f"<div><h1>Kiosk Ready</h1><p>ID: <code>{kiosk_label}</code></p>"
+        "<p style='color:#9ca3af;'>Waiting for a Target URL from Kiosk Manager...</p>"
+        "</div></body></html>"
+    )
+    from urllib.parse import quote
+
+    return f"data:text/html;charset=utf-8,{quote(html)}"
+
+
+def _inject_custom_js(page, state_store: LocalStateStore) -> None:
+    custom_js = state_store.snapshot().get("custom_js")
+    if not custom_js or not custom_js.strip():
+        return
+    try:
+        page.evaluate(custom_js)
+        logger.info("Injected custom_js (%d chars).", len(custom_js))
+    except PlaywrightError as exc:
+        logger.warning("Failed to inject custom_js: %s", exc)
+
+
+def _launch_browser(playwright):
+    launch_args = [
+        "--kiosk",
+        "--noerrdialogs",
+        "--disable-infobars",
+        "--disable-session-crashed-bubble",
+        "--autoplay-policy=no-user-gesture-required",
+        "--check-for-update-interval=31536000",
+    ]
+
+    if BROWSER_CHANNEL:
+        try:
+            logger.info("Launching Playwright Chromium with channel '%s'...", BROWSER_CHANNEL)
+            return playwright.chromium.launch(
+                channel=BROWSER_CHANNEL,
+                headless=False,
+                args=launch_args,
+            )
+        except PlaywrightError as exc:
+            logger.warning(
+                "Could not launch browser channel '%s' (%s); falling back to bundled Chromium.",
+                BROWSER_CHANNEL,
+                exc,
+            )
+
+    logger.info("Launching Playwright bundled Chromium...")
+    return playwright.chromium.launch(headless=False, args=launch_args)
+
+
+def _navigate_to_target(page, state_store: LocalStateStore, runtime_status: RuntimeStatus) -> None:
+    target_url = (state_store.snapshot().get("target_url") or "").strip()
+    url_to_open = target_url or _waiting_page_url()
+    logger.info("Navigating kiosk browser to: %s", target_url or "[waiting screen]")
+    try:
+        page.goto(url_to_open, wait_until="load", timeout=45000)
+        runtime_status.set(current_url=target_url if target_url else "")
+    except PlaywrightError as exc:
+        logger.warning("Navigation error for '%s': %s", url_to_open, exc)
+
+
+def browser_supervisor_loop(
+    state_store: LocalStateStore,
+    runtime_status: RuntimeStatus,
+    browser_actions: queue.Queue[str],
+    stop_event: threading.Event,
+) -> None:
+    """Keep the kiosk browser running fullscreen, handling navigation, reloads, and crash recovery."""
+    with sync_playwright() as playwright:
+        while not stop_event.is_set():
+            browser = None
+            try:
+                browser = _launch_browser(playwright)
+                context = browser.new_context(no_viewport=True)
+                page = context.new_page()
+
+                # Inject cached custom_js on every page load.
+                page.on("load", lambda _p: _inject_custom_js(page, state_store))
+
+                _navigate_to_target(page, state_store, runtime_status)
+
+                while not stop_event.is_set():
+                    if not browser.is_connected() or page.is_closed():
+                        raise PlaywrightError("Browser or page closed unexpectedly.")
+
+                    # Drain pending actions (coalesce multiple reloads/navigates).
+                    action_to_run: str | None = None
+                    while True:
+                        try:
+                            act = browser_actions.get_nowait()
+                            if act == "navigate":
+                                action_to_run = "navigate"
+                            elif act == "reload" and action_to_run != "navigate":
+                                action_to_run = "reload"
+                        except queue.Empty:
+                            break
+
+                    if action_to_run == "navigate":
+                        _navigate_to_target(page, state_store, runtime_status)
+                    elif action_to_run == "reload":
+                        logger.info("Reloading kiosk page...")
+                        try:
+                            page.reload(wait_until="load", timeout=45000)
+                        except PlaywrightError as exc:
+                            logger.warning("Reload error (%s); retrying navigation.", exc)
+                            _navigate_to_target(page, state_store, runtime_status)
+
+                    # Keep current_url fresh for heartbeats.
+                    try:
+                        live_url = page.url or ""
+                        if not live_url.startswith("data:text/html"):
+                            runtime_status.set(current_url=live_url)
+                    except PlaywrightError:
+                        pass
+
+                    # Pump Playwright events briefly without busy-spinning.
+                    try:
+                        page.wait_for_timeout(1000)
+                    except PlaywrightError:
+                        raise
+
+            except KeyboardInterrupt:
+                stop_event.set()
+                break
+            except Exception as exc:
+                if stop_event.is_set():
+                    break
+                logger.error("Browser crashed or closed (%s); relaunching in 3s...", exc)
+                runtime_status.set(status="browser_error")
+                stop_event.wait(3.0)
+            finally:
+                if browser is not None:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    logger.info("Starting Kiosk Agent (kiosk_id=%s, server=%s)", KIOSK_ID or "UNSET", SERVER_URL or "UNSET")
+
+    state_store = LocalStateStore(STATE_FILE)
+    runtime_status = RuntimeStatus()
+    browser_actions: queue.Queue[str] = queue.Queue()
+    stop_event = threading.Event()
+
+    shutdown_thread = threading.Thread(
+        target=shutdown_failsafe_loop,
+        args=(state_store, stop_event),
+        name="shutdown-failsafe",
+        daemon=True,
+    )
+    heartbeat_thread = threading.Thread(
+        target=heartbeat_loop,
+        args=(state_store, runtime_status, browser_actions, stop_event),
+        name="heartbeat-loop",
+        daemon=True,
+    )
+
+    shutdown_thread.start()
+    heartbeat_thread.start()
+
+    try:
+        browser_supervisor_loop(state_store, runtime_status, browser_actions, stop_event)
+    except KeyboardInterrupt:
+        logger.info("Shutting down Kiosk Agent (KeyboardInterrupt).")
+    finally:
+        stop_event.set()
+
+
+if __name__ == "__main__":
+    main()

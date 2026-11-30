@@ -26,3 +26,31 @@ A lightweight, open-source fleet manager for Windows PCs running as public web k
    source .venv/bin/activate  # On Windows: .venv\Scripts\activate
    pip install -r requirements.txt
    uvicorn main:app --reload
+   ```
+
+## Quick Start: Windows Kiosk Agent
+
+1. **Clone the Repository on the Windows Kiosk**
+   ```powershell
+   git clone https://github.com/DenRosl/kiosk-manager.git C:\kiosk-manager
+   cd C:\kiosk-manager\agent
+   python -m venv .venv
+   .venv\Scripts\activate
+   pip install -r requirements.txt
+   ```
+   *(Microsoft Edge is used by default on Windows. If you prefer Playwright's bundled Chromium instead, run `playwright install chromium` and set `BROWSER_CHANNEL=` in `.env`.)*
+
+2. **Configure `.env`**
+   * Copy `.env.example` to `.env` in `C:\kiosk-manager\` (or `C:\kiosk-manager\agent\`) and set:
+     * `SERVER_URL` — your Render URL (e.g., `https://kiosk-manager-xxxx.onrender.com`)
+     * `KIOSK_ID` — unique slug for this PC (e.g., `lobby-east`)
+     * `AGENT_API_KEY` — must match the `AGENT_API_KEY` in Render's Environment tab
+
+3. **Auto-Start via Windows Task Scheduler**
+   * Open **Task Scheduler** → **Create Task…**
+   * **General:** Name it `Kiosk Manager Agent`, select **Run only when user is logged on** (required so the browser opens on the interactive desktop), and check **Run with highest privileges**.
+   * **Triggers:** New → **At log on** (for the kiosk user account).
+   * **Actions:** New → **Start a program** → Program/script: `C:\kiosk-manager\agent\start_kiosk.bat`
+   * **Settings:** Uncheck **Stop the task if it runs longer than 3 days**.
+   * On every boot, `start_kiosk.bat` waits briefly for Wi-Fi, runs `git pull --ff-only` (skipping gracefully if offline), and launches `agent\kiosk_agent.py`.
+
