@@ -19,7 +19,9 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from database import (
+    ALL_SCHEDULE_KEYS,
     DEFAULT_SHUTDOWN_TIME,
+    FIRST_WED_KEY,
     VALID_COMMANDS,
     WEEKDAY_KEYS,
     WEEKDAY_LABELS,
@@ -34,6 +36,7 @@ from database import (
     get_today_weekday_key,
     get_weekly_defaults,
     init_db,
+    is_first_wednesday,
     list_kiosks,
     list_schedule_overrides,
     parse_weekly_schedule,
@@ -156,6 +159,7 @@ async def _build_kiosks_context(client) -> dict[str, Any]:
     """Build template context for the kiosk overview table."""
     today_date = get_today_date_str()
     today_weekday = get_today_weekday_key()
+    first_wed_today = is_first_wednesday()
     raw_kiosks = await list_kiosks(client)
     weekly_defaults = await get_weekly_defaults(client)
     global_override, per_kiosk_overrides = await get_today_overrides_map(client, today_date)
@@ -174,6 +178,7 @@ async def _build_kiosks_context(client) -> dict[str, Any]:
             weekly_defaults=weekly_defaults,
             global_override=global_override,
             per_kiosk_overrides=per_kiosk_overrides,
+            first_wednesday_today=first_wed_today,
         )
 
         enriched.append(
@@ -193,6 +198,7 @@ async def _build_kiosks_context(client) -> dict[str, Any]:
         "today_date": today_date,
         "today_weekday": today_weekday,
         "today_weekday_label": WEEKDAY_LABELS[today_weekday],
+        "first_wed_today": first_wed_today,
         "weekly_defaults": weekly_defaults,
         "weekday_keys": WEEKDAY_KEYS,
         "weekday_labels": WEEKDAY_LABELS,
@@ -310,7 +316,7 @@ async def kiosks_table_partial(request: Request):
 
 @app.post("/weekly-schedule", dependencies=[Depends(verify_admin_auth)])
 async def update_weekly_schedule_route(request: Request):
-    """Save the fleet-wide default shutdown time for each day of the week (Mon-Sun)."""
+    """Save the fleet-wide default shutdown times (Mon-Sun + optional 1st Wednesday)."""
     form = await request.form()
     schedule: dict[str, str] = {}
     for day in WEEKDAY_KEYS:
@@ -321,6 +327,14 @@ async def update_weekly_schedule_route(request: Request):
                 status_code=status.HTTP_303_SEE_OTHER,
             )
         schedule[day] = val
+
+    first_wed_val = str(form.get(FIRST_WED_KEY, "")).strip()
+    if first_wed_val and not _TIME_RE.match(first_wed_val):
+        return RedirectResponse(
+            url=f"/?error={quote_plus('Invalid time for 1st Wed of Month (use 24-hour HH:MM).')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    schedule[FIRST_WED_KEY] = first_wed_val
 
     await save_weekly_defaults(request.app.state.db, schedule)
     return RedirectResponse(
@@ -416,7 +430,7 @@ async def save_kiosk_edits(kiosk_id: str, request: Request):
         )
 
     weekly_schedule: dict[str, str | None] = {}
-    for day in WEEKDAY_KEYS:
+    for day in ALL_SCHEDULE_KEYS:
         val = str(form.get(f"weekly_{day}", "")).strip()
         if val:
             if not _TIME_RE.match(val):

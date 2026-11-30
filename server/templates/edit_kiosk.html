@@ -47,7 +47,7 @@
         <span class="muted" style="margin-bottom: 0.65rem;">
           Leave a day blank to inherit the fleet-wide weekly default shown below each box.
         </span>
-        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.75rem;">
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 0.75rem;">
           {% for day in weekday_keys %}
             <div class="field">
               <label for="weekly_{{ day }}">{{ weekday_labels[day] }}</label>
@@ -60,6 +60,18 @@
               <span class="muted" style="font-size: 0.75rem;">Fleet: {{ weekly_defaults[day] }}</span>
             </div>
           {% endfor %}
+          <div class="field">
+            <label for="weekly_first_wed">1st Wed of Month</label>
+            <input
+              id="weekly_first_wed"
+              name="weekly_first_wed"
+              type="time"
+              value="{{ kiosk_weekly.get('first_wed', '') }}"
+            >
+            <span class="muted" style="font-size: 0.75rem;">
+              Fleet: {{ weekly_defaults.get('first_wed') or ('Wed (' ~ weekly_defaults['wed'] ~ ')') }}
+            </span>
+          </div>
         </div>
       </div>
 

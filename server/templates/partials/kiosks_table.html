@@ -64,6 +64,10 @@
                 <strong>{{ k.shutdown_time_today }}</strong>
                 {% if k.shutdown_source == "date_override" %}
                   <span class="badge badge-pending">Date Override</span>
+                {% elif k.shutdown_source == "kiosk_first_wed" %}
+                  <span class="badge badge-info">Kiosk 1st Wed</span>
+                {% elif k.shutdown_source == "fleet_first_wed" %}
+                  <span class="badge badge-info">1st Wed</span>
                 {% elif k.shutdown_source == "kiosk_weekly" %}
                   <span class="badge badge-info">Kiosk Schedule</span>
                 {% else %}

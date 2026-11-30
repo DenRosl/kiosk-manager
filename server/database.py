@@ -24,6 +24,8 @@ load_dotenv(_SERVER_DIR / ".env")
 DEFAULT_SHUTDOWN_TIME = "21:00"
 VALID_COMMANDS = frozenset({"reload", "reboot", "shutdown"})
 WEEKDAY_KEYS: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+FIRST_WED_KEY = "first_wed"
+ALL_SCHEDULE_KEYS: tuple[str, ...] = (*WEEKDAY_KEYS, FIRST_WED_KEY)
 WEEKDAY_LABELS: dict[str, str] = {
     "mon": "Monday",
     "tue": "Tuesday",
@@ -32,6 +34,7 @@ WEEKDAY_LABELS: dict[str, str] = {
     "fri": "Friday",
     "sat": "Saturday",
     "sun": "Sunday",
+    FIRST_WED_KEY: "1st Wed of Month",
 }
 LOCAL_FALLBACK_DB_URL = f"file:{(_SERVER_DIR / 'local_kiosk.db').as_posix()}"
 
@@ -64,8 +67,14 @@ def get_today_weekday_key() -> str:
     return WEEKDAY_KEYS[get_local_now().weekday()]
 
 
+def is_first_wednesday(dt: datetime | None = None) -> bool:
+    """Return True if dt (or today in configured TZ) is the 1st Wednesday of the month."""
+    current = dt or get_local_now()
+    return current.weekday() == 2 and 1 <= current.day <= 7
+
+
 def parse_weekly_schedule(raw: str | None) -> dict[str, str]:
-    """Parse a JSON weekly schedule string into a clean {weekday_key: 'HH:MM'} dict."""
+    """Parse a JSON weekly schedule string into a clean {schedule_key: 'HH:MM'} dict."""
     if not raw:
         return {}
     try:
@@ -75,7 +84,7 @@ def parse_weekly_schedule(raw: str | None) -> dict[str, str]:
     if not isinstance(data, dict):
         return {}
     result: dict[str, str] = {}
-    for day in WEEKDAY_KEYS:
+    for day in ALL_SCHEDULE_KEYS:
         val = data.get(day)
         if isinstance(val, str) and val.strip():
             result[day] = val.strip()
@@ -83,12 +92,12 @@ def parse_weekly_schedule(raw: str | None) -> dict[str, str]:
 
 
 def serialize_weekly_schedule(schedule: dict[str, str | None] | None) -> str | None:
-    """Serialize a {weekday_key: 'HH:MM'} dict to compact JSON, or None if all empty."""
+    """Serialize a {schedule_key: 'HH:MM'} dict to compact JSON, or None if all empty."""
     if not schedule:
         return None
     cleaned = {
         day: val.strip()
-        for day in WEEKDAY_KEYS
+        for day in ALL_SCHEDULE_KEYS
         if isinstance((val := schedule.get(day)), str) and val.strip()
     }
     return json.dumps(cleaned) if cleaned else None
@@ -179,9 +188,10 @@ async def init_db(client: libsql_client.Client) -> None:
 
 
 async def get_weekly_defaults(client: libsql_client.Client) -> dict[str, str]:
-    """Return the fleet-wide default shutdown time for each weekday ('mon'..'sun')."""
+    """Return the fleet-wide default shutdown times ('mon'..'sun', plus optional 'first_wed')."""
     rs = await client.execute("SELECT day_of_week, shutdown_time FROM weekly_defaults")
-    defaults = {day: DEFAULT_SHUTDOWN_TIME for day in WEEKDAY_KEYS}
+    defaults: dict[str, str] = {day: DEFAULT_SHUTDOWN_TIME for day in WEEKDAY_KEYS}
+    defaults[FIRST_WED_KEY] = ""
     for row in _rows_to_dicts(rs):
         day = row["day_of_week"]
         if day in defaults and row["shutdown_time"]:
@@ -190,7 +200,7 @@ async def get_weekly_defaults(client: libsql_client.Client) -> dict[str, str]:
 
 
 async def save_weekly_defaults(client: libsql_client.Client, schedule: dict[str, str]) -> None:
-    """Upsert fleet-wide default shutdown times for all 7 days of the week."""
+    """Upsert fleet-wide default shutdown times for Mon-Sun and optional 1st Wednesday."""
     for day in WEEKDAY_KEYS:
         time_val = (schedule.get(day) or DEFAULT_SHUTDOWN_TIME).strip()
         await client.execute(
@@ -202,6 +212,22 @@ async def save_weekly_defaults(client: libsql_client.Client, schedule: dict[str,
             [day, time_val],
         )
 
+    first_wed_val = (schedule.get(FIRST_WED_KEY) or "").strip()
+    if first_wed_val:
+        await client.execute(
+            """
+            INSERT INTO weekly_defaults (day_of_week, shutdown_time)
+            VALUES (?, ?)
+            ON CONFLICT(day_of_week) DO UPDATE SET shutdown_time = excluded.shutdown_time
+            """,
+            [FIRST_WED_KEY, first_wed_val],
+        )
+    else:
+        await client.execute(
+            "DELETE FROM weekly_defaults WHERE day_of_week = ?",
+            [FIRST_WED_KEY],
+        )
+
 
 def resolve_shutdown_time(
     kiosk: dict[str, Any],
@@ -209,15 +235,18 @@ def resolve_shutdown_time(
     weekly_defaults: dict[str, str],
     global_override: str | None,
     per_kiosk_overrides: dict[str, str],
+    first_wednesday_today: bool = False,
 ) -> tuple[str, str]:
     """
     Resolve today's shutdown time and its source label.
     Priority:
       1. Kiosk-specific date override
       2. Fleet-wide date override
-      3. Kiosk-specific weekday schedule
-      4. Fleet-wide weekday default
-      5. Legacy kiosk default_shutdown_time / 21:00
+      3. Kiosk-specific 1st Wednesday schedule (if today is 1st Wednesday)
+      4. Fleet-wide 1st Wednesday default (if today is 1st Wednesday)
+      5. Kiosk-specific weekday schedule
+      6. Fleet-wide weekday default
+      7. Legacy kiosk default_shutdown_time / 21:00
     """
     kiosk_id = kiosk["id"]
     if kiosk_id in per_kiosk_overrides:
@@ -226,6 +255,12 @@ def resolve_shutdown_time(
         return global_override, "date_override"
 
     kiosk_weekly = parse_weekly_schedule(kiosk.get("weekly_shutdown_schedule"))
+    if first_wednesday_today:
+        if FIRST_WED_KEY in kiosk_weekly:
+            return kiosk_weekly[FIRST_WED_KEY], "kiosk_first_wed"
+        if weekly_defaults.get(FIRST_WED_KEY):
+            return weekly_defaults[FIRST_WED_KEY], "fleet_first_wed"
+
     if weekday_key in kiosk_weekly:
         return kiosk_weekly[weekday_key], "kiosk_weekly"
 
@@ -357,6 +392,7 @@ async def record_heartbeat_and_pop_command(
         weekly_defaults=weekly_defaults,
         global_override=global_override,
         per_kiosk_overrides=per_kiosk_overrides,
+        first_wednesday_today=is_first_wednesday(),
     )
 
     return {
