@@ -36,6 +36,7 @@ from database import (
     get_today_weekday_key,
     get_weekly_defaults,
     init_db,
+    is_command_expired,
     is_first_wednesday,
     list_kiosks,
     list_schedule_overrides,
@@ -182,9 +183,14 @@ async def _build_kiosks_context(client) -> dict[str, Any]:
             first_wednesday_today=first_wed_today,
         )
 
+        pending_command = k.get("pending_command")
+        if pending_command and is_command_expired(k.get("pending_command_at")):
+            pending_command = None
+
         enriched.append(
             {
                 **k,
+                "pending_command": pending_command,
                 "is_online": is_online,
                 "last_seen_display": last_seen_display,
                 "shutdown_time_today": shutdown_today,
@@ -475,14 +481,14 @@ async def trigger_all_kiosks_command(
             detail=f"Unsupported command '{command}'.",
         )
 
-    await queue_command_all(request.app.state.db, clean_cmd)
+    queued_count = await queue_command_all(request.app.state.db, clean_cmd)
 
     if _is_htmx(request):
         context = await _build_kiosks_context(request.app.state.db)
         return templates.TemplateResponse(request, "partials/kiosks_table.html", context)
 
     return RedirectResponse(
-        url=f"/?message={quote_plus(f'Queued {clean_cmd} for all kiosks.')}",
+        url=f"/?message={quote_plus(f'Queued {clean_cmd} for {queued_count} online kiosk(s).')}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
 

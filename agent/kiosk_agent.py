@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import queue
 import random
@@ -49,6 +50,7 @@ AGENT_API_KEY = os.getenv("AGENT_API_KEY", "").strip()
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "msedge").strip()  # 'msedge', 'chrome', or '' for bundled chromium
 HEARTBEAT_INTERVAL_SEC = int(os.getenv("HEARTBEAT_INTERVAL_SEC", "60"))
 SHUTDOWN_CHECK_INTERVAL_SEC = int(os.getenv("SHUTDOWN_CHECK_INTERVAL_SEC", "30"))
+SHUTDOWN_STARTUP_GRACE_SEC = int(os.getenv("SHUTDOWN_STARTUP_GRACE_SEC", "180"))
 HTTP_TIMEOUT_SEC = int(os.getenv("HTTP_TIMEOUT_SEC", "20"))
 DRY_RUN_POWER = os.getenv("DRY_RUN_POWER", "").strip().lower() in {"1", "true", "yes"}
 
@@ -67,7 +69,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+        RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"),
     ],
 )
 logger = logging.getLogger("kiosk-agent")
@@ -160,6 +162,14 @@ def parse_hhmm(value: str | None) -> tuple[int, int] | None:
 
 def shutdown_failsafe_loop(state_store: LocalStateStore, stop_event: threading.Event) -> None:
     """Check local clock every 30s against cached shutdown_time_today, even when offline."""
+    if SHUTDOWN_STARTUP_GRACE_SEC > 0:
+        logger.info(
+            "Shutdown fail-safe waiting %ds startup grace period before enforcing schedule...",
+            SHUTDOWN_STARTUP_GRACE_SEC,
+        )
+        if stop_event.wait(SHUTDOWN_STARTUP_GRACE_SEC):
+            return
+
     shutdown_triggered = False
     while not stop_event.is_set():
         state = state_store.snapshot()

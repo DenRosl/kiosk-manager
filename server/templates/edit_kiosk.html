@@ -106,7 +106,8 @@
       <form
         action="/kiosks/{{ kiosk.id }}/delete"
         method="post"
-        onsubmit="return confirm('Permanently delete kiosk {{ kiosk.name }} ({{ kiosk.id }})?');"
+        data-confirm="Permanently delete kiosk {{ kiosk.name }} ({{ kiosk.id }})?"
+        onsubmit="return confirm(this.dataset.confirm);"
       >
         <button type="submit" class="btn btn-danger">Delete Kiosk</button>
       </form>

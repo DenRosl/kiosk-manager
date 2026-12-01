@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -23,6 +23,8 @@ load_dotenv(_SERVER_DIR / ".env")
 
 DEFAULT_SHUTDOWN_TIME = "21:00"
 VALID_COMMANDS = frozenset({"reload", "reboot", "shutdown"})
+COMMAND_TTL = timedelta(minutes=10)
+FLEET_COMMAND_ONLINE_WINDOW = timedelta(minutes=5)
 WEEKDAY_KEYS: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 FIRST_WED_KEY = "first_wed"
 ALL_SCHEDULE_KEYS: tuple[str, ...] = (*WEEKDAY_KEYS, FIRST_WED_KEY)
@@ -120,6 +122,20 @@ def get_client() -> libsql_client.Client:
     return libsql_client.create_client(url=url, auth_token=auth_token)
 
 
+def is_command_expired(command_at: str | None, now: datetime | None = None) -> bool:
+    """Return True if a queued command timestamp is older than COMMAND_TTL."""
+    if not command_at:
+        return False
+    try:
+        queued_dt = datetime.fromisoformat(command_at)
+        if queued_dt.tzinfo is None:
+            queued_dt = queued_dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    ref = now or datetime.now(timezone.utc)
+    return (ref - queued_dt) > COMMAND_TTL
+
+
 def _rows_to_dicts(result_set: libsql_client.ResultSet) -> list[dict[str, Any]]:
     """Convert a libsql ResultSet into a list of plain dictionaries."""
     columns = list(result_set.columns)
@@ -128,63 +144,65 @@ def _rows_to_dicts(result_set: libsql_client.ResultSet) -> list[dict[str, Any]]:
 
 async def init_db(client: libsql_client.Client) -> None:
     """Create required tables/columns/indexes and seed default weekly shutdown times."""
-    await client.execute(
-        """
-        CREATE TABLE IF NOT EXISTS kiosks (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            target_url TEXT NOT NULL DEFAULT '',
-            custom_js TEXT,
-            js_hash TEXT,
-            default_shutdown_time TEXT NOT NULL DEFAULT '21:00',
-            weekly_shutdown_schedule TEXT,
-            pending_command TEXT,
-            last_seen TEXT,
-            last_status TEXT,
-            current_url TEXT
-        )
-        """
+    await client.batch(
+        [
+            """
+            CREATE TABLE IF NOT EXISTS kiosks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                target_url TEXT NOT NULL DEFAULT '',
+                custom_js TEXT,
+                js_hash TEXT,
+                default_shutdown_time TEXT NOT NULL DEFAULT '21:00',
+                weekly_shutdown_schedule TEXT,
+                pending_command TEXT,
+                pending_command_at TEXT,
+                last_seen TEXT,
+                last_status TEXT,
+                current_url TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS weekly_defaults (
+                day_of_week TEXT PRIMARY KEY,
+                shutdown_time TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS schedule_overrides (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                override_date TEXT NOT NULL,
+                shutdown_time TEXT NOT NULL,
+                kiosk_id TEXT
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_schedule_overrides_date_kiosk
+            ON schedule_overrides (override_date, kiosk_id)
+            """,
+            *[
+                (
+                    """
+                    INSERT OR IGNORE INTO weekly_defaults (day_of_week, shutdown_time)
+                    VALUES (?, ?)
+                    """,
+                    [day, DEFAULT_SHUTDOWN_TIME],
+                )
+                for day in WEEKDAY_KEYS
+            ],
+        ]
     )
 
-    # Idempotent upgrade for existing Turso databases created before weekly schedules.
+    # Idempotent upgrades for existing Turso databases created before new columns.
     pragma_rs = await client.execute("PRAGMA table_info(kiosks)")
     existing_cols = {row["name"] for row in _rows_to_dicts(pragma_rs)}
+    alter_stmts: list[str] = []
     if "weekly_shutdown_schedule" not in existing_cols:
-        await client.execute("ALTER TABLE kiosks ADD COLUMN weekly_shutdown_schedule TEXT")
-
-    await client.execute(
-        """
-        CREATE TABLE IF NOT EXISTS weekly_defaults (
-            day_of_week TEXT PRIMARY KEY,
-            shutdown_time TEXT NOT NULL
-        )
-        """
-    )
-    for day in WEEKDAY_KEYS:
-        await client.execute(
-            """
-            INSERT OR IGNORE INTO weekly_defaults (day_of_week, shutdown_time)
-            VALUES (?, ?)
-            """,
-            [day, DEFAULT_SHUTDOWN_TIME],
-        )
-
-    await client.execute(
-        """
-        CREATE TABLE IF NOT EXISTS schedule_overrides (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            override_date TEXT NOT NULL,
-            shutdown_time TEXT NOT NULL,
-            kiosk_id TEXT
-        )
-        """
-    )
-    await client.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_schedule_overrides_date_kiosk
-        ON schedule_overrides (override_date, kiosk_id)
-        """
-    )
+        alter_stmts.append("ALTER TABLE kiosks ADD COLUMN weekly_shutdown_schedule TEXT")
+    if "pending_command_at" not in existing_cols:
+        alter_stmts.append("ALTER TABLE kiosks ADD COLUMN pending_command_at TEXT")
+    if alter_stmts:
+        await client.batch(alter_stmts)
 
 
 async def get_weekly_defaults(client: libsql_client.Client) -> dict[str, str]:
@@ -201,32 +219,41 @@ async def get_weekly_defaults(client: libsql_client.Client) -> dict[str, str]:
 
 async def save_weekly_defaults(client: libsql_client.Client, schedule: dict[str, str]) -> None:
     """Upsert fleet-wide default shutdown times for Mon-Sun and optional 1st Wednesday."""
+    statements: list[tuple[str, list[Any]]] = []
     for day in WEEKDAY_KEYS:
         time_val = (schedule.get(day) or DEFAULT_SHUTDOWN_TIME).strip()
-        await client.execute(
-            """
-            INSERT INTO weekly_defaults (day_of_week, shutdown_time)
-            VALUES (?, ?)
-            ON CONFLICT(day_of_week) DO UPDATE SET shutdown_time = excluded.shutdown_time
-            """,
-            [day, time_val],
+        statements.append(
+            (
+                """
+                INSERT INTO weekly_defaults (day_of_week, shutdown_time)
+                VALUES (?, ?)
+                ON CONFLICT(day_of_week) DO UPDATE SET shutdown_time = excluded.shutdown_time
+                """,
+                [day, time_val],
+            )
         )
 
     first_wed_val = (schedule.get(FIRST_WED_KEY) or "").strip()
     if first_wed_val:
-        await client.execute(
-            """
-            INSERT INTO weekly_defaults (day_of_week, shutdown_time)
-            VALUES (?, ?)
-            ON CONFLICT(day_of_week) DO UPDATE SET shutdown_time = excluded.shutdown_time
-            """,
-            [FIRST_WED_KEY, first_wed_val],
+        statements.append(
+            (
+                """
+                INSERT INTO weekly_defaults (day_of_week, shutdown_time)
+                VALUES (?, ?)
+                ON CONFLICT(day_of_week) DO UPDATE SET shutdown_time = excluded.shutdown_time
+                """,
+                [FIRST_WED_KEY, first_wed_val],
+            )
         )
     else:
-        await client.execute(
-            "DELETE FROM weekly_defaults WHERE day_of_week = ?",
-            [FIRST_WED_KEY],
+        statements.append(
+            (
+                "DELETE FROM weekly_defaults WHERE day_of_week = ?",
+                [FIRST_WED_KEY],
+            )
         )
+
+    await client.batch(statements)
 
 
 def resolve_shutdown_time(
@@ -283,6 +310,7 @@ async def get_kiosk(client: libsql_client.Client, kiosk_id: str) -> dict[str, An
             default_shutdown_time,
             weekly_shutdown_schedule,
             pending_command,
+            pending_command_at,
             last_seen,
             last_status,
             current_url
@@ -336,7 +364,8 @@ async def record_heartbeat_and_pop_command(
     atomically clear any pending_command so it is delivered only once, and return the
     config/command payload needed for the heartbeat response.
     """
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
     kiosk = await get_kiosk(client, kiosk_id)
 
     if kiosk is None:
@@ -351,11 +380,12 @@ async def record_heartbeat_and_pop_command(
                 default_shutdown_time,
                 weekly_shutdown_schedule,
                 pending_command,
+                pending_command_at,
                 last_seen,
                 last_status,
                 current_url
             )
-            VALUES (?, ?, '', NULL, NULL, ?, NULL, NULL, ?, ?, ?)
+            VALUES (?, ?, '', NULL, NULL, ?, NULL, NULL, NULL, ?, ?, ?)
             """,
             [kiosk_id, kiosk_id, DEFAULT_SHUTDOWN_TIME, now_iso, status, current_url],
         )
@@ -366,21 +396,54 @@ async def record_heartbeat_and_pop_command(
             "default_shutdown_time": DEFAULT_SHUTDOWN_TIME,
             "weekly_shutdown_schedule": None,
             "pending_command": None,
+            "pending_command_at": None,
         }
         command = None
     else:
-        command = kiosk["pending_command"]
-        await client.execute(
-            """
-            UPDATE kiosks
-            SET last_seen = ?,
-                last_status = ?,
-                current_url = ?,
-                pending_command = NULL
-            WHERE id = ?
-            """,
-            [now_iso, status, current_url, kiosk_id],
-        )
+        raw_command = kiosk["pending_command"]
+        raw_command_at = kiosk.get("pending_command_at")
+        if raw_command is None:
+            command = None
+            await client.execute(
+                """
+                UPDATE kiosks
+                SET last_seen = ?,
+                    last_status = ?,
+                    current_url = ?
+                WHERE id = ?
+                """,
+                [now_iso, status, current_url, kiosk_id],
+            )
+        else:
+            command = None if is_command_expired(raw_command_at, now=now_dt) else raw_command
+            expected_at = raw_command_at or ""
+            await client.execute(
+                """
+                UPDATE kiosks
+                SET last_seen = ?,
+                    last_status = ?,
+                    current_url = ?,
+                    pending_command = CASE
+                        WHEN pending_command = ? AND COALESCE(pending_command_at, '') = ? THEN NULL
+                        ELSE pending_command
+                    END,
+                    pending_command_at = CASE
+                        WHEN pending_command = ? AND COALESCE(pending_command_at, '') = ? THEN NULL
+                        ELSE pending_command_at
+                    END
+                WHERE id = ?
+                """,
+                [
+                    now_iso,
+                    status,
+                    current_url,
+                    raw_command,
+                    expected_at,
+                    raw_command,
+                    expected_at,
+                    kiosk_id,
+                ],
+            )
 
     today_str = get_today_date_str()
     weekday_key = get_today_weekday_key()
@@ -416,6 +479,7 @@ async def list_kiosks(client: libsql_client.Client) -> list[dict[str, Any]]:
             default_shutdown_time,
             weekly_shutdown_schedule,
             pending_command,
+            pending_command_at,
             last_seen,
             last_status,
             current_url
@@ -519,28 +583,36 @@ async def queue_command(
     if existing is None:
         return False
 
+    now_iso = datetime.now(timezone.utc).isoformat()
     await client.execute(
         """
         UPDATE kiosks
-        SET pending_command = ?
+        SET pending_command = ?,
+            pending_command_at = ?
         WHERE id = ?
         """,
-        [command, kiosk_id],
+        [command, now_iso, kiosk_id],
     )
     return True
 
 
 async def queue_command_all(client: libsql_client.Client, command: str) -> int:
-    """Queue a one-shot command (reload, reboot, shutdown) for every registered kiosk."""
+    """Queue a one-shot command (reload, reboot, shutdown) for all recently online kiosks."""
     if command not in VALID_COMMANDS:
         raise ValueError(f"Invalid command: {command}")
 
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    cutoff_iso = (now_dt - FLEET_COMMAND_ONLINE_WINDOW).isoformat()
     rs = await client.execute(
         """
         UPDATE kiosks
-        SET pending_command = ?
+        SET pending_command = ?,
+            pending_command_at = ?
+        WHERE last_seen IS NOT NULL
+          AND last_seen >= ?
         """,
-        [command],
+        [command, now_iso, cutoff_iso],
     )
     return int(rs.rows_affected or 0)
 
