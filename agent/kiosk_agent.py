@@ -424,6 +424,36 @@ def _launch_browser_context(playwright):
     return playwright.chromium.launch_persistent_context(**common_kwargs)
 
 
+def _get_agent_version() -> str:
+    """Return short git commit hash for diagnostics, or 'unknown' if unavailable."""
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        return out or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _close_extra_pages(context, primary_page) -> int:
+    """Close any extra tabs/popups opened on top of the primary kiosk page."""
+    closed = 0
+    for other in list(context.pages):
+        if other is primary_page:
+            continue
+        try:
+            other.close()
+            closed += 1
+        except PlaywrightError:
+            pass
+    if closed:
+        logger.info("Closed %d extra browser tab(s).", closed)
+    return closed
+
+
 def _navigate_to_target(page, state_store: LocalStateStore, runtime_status: RuntimeStatus) -> None:
     target_url = (state_store.snapshot().get("target_url") or "").strip()
     url_to_open = target_url or _waiting_page_url()
@@ -472,15 +502,19 @@ def browser_supervisor_loop(
                             break
 
                     if action_to_run == "navigate":
+                        _close_extra_pages(context, page)
+                        page.bring_to_front()
                         _navigate_to_target(page, state_store, runtime_status)
                     elif action_to_run == "reload":
+                        _close_extra_pages(context, page)
+                        page.bring_to_front()
                         target_url = (state_store.snapshot().get("target_url") or "").strip()
                         live_url = page.url or ""
                         if target_url and live_url != target_url:
                             logger.info("Reloading kiosk back to target_url: %s", target_url)
                             _navigate_to_target(page, state_store, runtime_status)
                         else:
-                            logger.info("Reloading kiosk page...")
+                            logger.info("Reloading kiosk page (%s)...", live_url or target_url)
                             try:
                                 page.reload(wait_until="load", timeout=45000)
                             except PlaywrightError as exc:
@@ -524,7 +558,12 @@ def browser_supervisor_loop(
 
 
 def main() -> None:
-    logger.info("Starting Kiosk Agent (kiosk_id=%s, server=%s)", KIOSK_ID or "UNSET", SERVER_URL or "UNSET")
+    logger.info(
+        "Starting Kiosk Agent (kiosk_id=%s, version=%s, server=%s)",
+        KIOSK_ID or "UNSET",
+        _get_agent_version(),
+        SERVER_URL or "UNSET",
+    )
 
     state_store = LocalStateStore(STATE_FILE)
     runtime_status = RuntimeStatus()
