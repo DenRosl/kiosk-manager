@@ -474,12 +474,18 @@ def browser_supervisor_loop(
                     if action_to_run == "navigate":
                         _navigate_to_target(page, state_store, runtime_status)
                     elif action_to_run == "reload":
-                        logger.info("Reloading kiosk page...")
-                        try:
-                            page.reload(wait_until="load", timeout=45000)
-                        except PlaywrightError as exc:
-                            logger.warning("Reload error (%s); retrying navigation.", exc)
+                        target_url = (state_store.snapshot().get("target_url") or "").strip()
+                        live_url = page.url or ""
+                        if target_url and live_url != target_url:
+                            logger.info("Reloading kiosk back to target_url: %s", target_url)
                             _navigate_to_target(page, state_store, runtime_status)
+                        else:
+                            logger.info("Reloading kiosk page...")
+                            try:
+                                page.reload(wait_until="load", timeout=45000)
+                            except PlaywrightError as exc:
+                                logger.warning("Reload error (%s); retrying navigation.", exc)
+                                _navigate_to_target(page, state_store, runtime_status)
 
                     # Keep current_url fresh for heartbeats.
                     try:
