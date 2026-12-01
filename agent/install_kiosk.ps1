@@ -102,9 +102,9 @@ function Find-PythonExe {
         "C:\Program Files\Python31*\python.exe"
     )
     foreach ($pattern in $globPaths) {
-        $matches = Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
-        foreach ($m in $matches) {
-            return $m.FullName
+        $foundFiles = Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+        foreach ($m in $foundFiles) {
+            return [string]$m.FullName
         }
     }
 
@@ -125,7 +125,7 @@ function Ensure-Git {
 
     Write-Step "Installing Git via winget..."
     Ensure-Winget
-    & winget install --id Git.Git --exact --silent --accept-package-agreements --accept-source-agreements
+    & winget install --id Git.Git --exact --silent --accept-package-agreements --accept-source-agreements | Out-Host
     Refresh-SessionPath
 
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -144,12 +144,12 @@ function Ensure-Python {
     $py = Find-PythonExe
     if ($py) {
         Write-Ok "Python 3.11+ found: $py"
-        return $py
+        return [string]$py
     }
 
     Write-Step "Installing Python 3.11 via winget..."
     Ensure-Winget
-    & winget install --id Python.Python.3.11 --exact --silent --accept-package-agreements --accept-source-agreements
+    & winget install --id Python.Python.3.11 --exact --silent --accept-package-agreements --accept-source-agreements | Out-Host
     Refresh-SessionPath
 
     $py = Find-PythonExe
@@ -157,7 +157,7 @@ function Ensure-Python {
         throw "Python 3.11 was installed but could not be located yet. Close and reopen PowerShell as Administrator, then re-run."
     }
     Write-Ok "Python 3.11+ installed: $py"
-    return $py
+    return [string]$py
 }
 
 function Read-ExistingEnv([string]$Path) {
