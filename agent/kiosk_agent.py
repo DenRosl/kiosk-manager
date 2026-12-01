@@ -56,6 +56,7 @@ DRY_RUN_POWER = os.getenv("DRY_RUN_POWER", "").strip().lower() in {"1", "true", 
 
 STATE_FILE = AGENT_DIR / "local_state.json"
 LOG_FILE = AGENT_DIR / "kiosk_agent.log"
+BROWSER_PROFILE_DIR = AGENT_DIR / "browser_profile"
 
 DEFAULT_STATE: dict[str, Any] = {
     "target_url": "",
@@ -381,23 +382,36 @@ def _inject_custom_js(page, state_store: LocalStateStore) -> None:
         logger.warning("Failed to inject custom_js: %s", exc)
 
 
-def _launch_browser(playwright):
+def _launch_browser_context(playwright):
+    BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     launch_args = [
         "--kiosk",
+        "--start-fullscreen",
         "--noerrdialogs",
         "--disable-infobars",
         "--disable-session-crashed-bubble",
+        "--no-first-run",
+        "--no-default-browser-check",
         "--autoplay-policy=no-user-gesture-required",
         "--check-for-update-interval=31536000",
     ]
+    if BROWSER_CHANNEL.lower() == "msedge":
+        launch_args.append("--edge-kiosk-type=fullscreen")
+
+    common_kwargs = {
+        "user_data_dir": str(BROWSER_PROFILE_DIR),
+        "headless": False,
+        "no_viewport": True,
+        "args": launch_args,
+        "ignore_default_args": ["--enable-automation"],
+    }
 
     if BROWSER_CHANNEL:
         try:
-            logger.info("Launching Playwright Chromium with channel '%s'...", BROWSER_CHANNEL)
-            return playwright.chromium.launch(
+            logger.info("Launching persistent kiosk browser with channel '%s'...", BROWSER_CHANNEL)
+            return playwright.chromium.launch_persistent_context(
                 channel=BROWSER_CHANNEL,
-                headless=False,
-                args=launch_args,
+                **common_kwargs,
             )
         except PlaywrightError as exc:
             logger.warning(
@@ -406,8 +420,8 @@ def _launch_browser(playwright):
                 exc,
             )
 
-    logger.info("Launching Playwright bundled Chromium...")
-    return playwright.chromium.launch(headless=False, args=launch_args)
+    logger.info("Launching persistent kiosk browser with bundled Chromium...")
+    return playwright.chromium.launch_persistent_context(**common_kwargs)
 
 
 def _navigate_to_target(page, state_store: LocalStateStore, runtime_status: RuntimeStatus) -> None:
@@ -430,11 +444,10 @@ def browser_supervisor_loop(
     """Keep the kiosk browser running fullscreen, handling navigation, reloads, and crash recovery."""
     with sync_playwright() as playwright:
         while not stop_event.is_set():
-            browser = None
+            context = None
             try:
-                browser = _launch_browser(playwright)
-                context = browser.new_context(no_viewport=True)
-                page = context.new_page()
+                context = _launch_browser_context(playwright)
+                page = context.pages[0] if context.pages else context.new_page()
 
                 # Inject cached custom_js on every page load.
                 page.on("load", lambda _p: _inject_custom_js(page, state_store))
@@ -442,7 +455,8 @@ def browser_supervisor_loop(
                 _navigate_to_target(page, state_store, runtime_status)
 
                 while not stop_event.is_set():
-                    if not browser.is_connected() or page.is_closed():
+                    browser = context.browser
+                    if (browser is not None and not browser.is_connected()) or page.is_closed():
                         raise PlaywrightError("Browser or page closed unexpectedly.")
 
                     # Drain pending actions (coalesce multiple reloads/navigates).
@@ -491,9 +505,9 @@ def browser_supervisor_loop(
                 runtime_status.set(status="browser_error")
                 stop_event.wait(3.0)
             finally:
-                if browser is not None:
+                if context is not None:
                     try:
-                        browser.close()
+                        context.close()
                     except Exception:
                         pass
 

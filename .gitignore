@@ -3,10 +3,12 @@
 .env.*
 !.env.example
 
-# Kiosk agent runtime state & logs
+# Kiosk agent runtime state, browser profile & logs
 local_state.json
 local_state.json.tmp
+browser_profile/
 *.log
+*.log.*
 
 # Python caches & virtual environments
 __pycache__/
