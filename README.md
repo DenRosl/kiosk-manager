@@ -30,6 +30,35 @@ A lightweight, open-source fleet manager for Windows PCs running as public web k
 
 ## Quick Start: Windows Kiosk Agent
 
+### Automated Installer (Recommended)
+
+Open **PowerShell as Administrator** on the Windows 10/11 kiosk (logged into the kiosk user account) and run:
+
+```powershell
+irm https://raw.githubusercontent.com/DenRosl/kiosk-manager/main/agent/install_kiosk.ps1 | iex
+```
+
+The installer will automatically:
+1. Install **Git** and **Python 3.11+** via `winget` if missing.
+2. Clone (or update) this repo into `C:\kiosk-manager`.
+3. Create `agent\.venv` and install Python dependencies.
+4. Prompt for `SERVER_URL`, `KIOSK_ID` (defaults to the PC's hostname), and `AGENT_API_KEY`, and write `agent\.env`.
+5. Register the **Kiosk Manager Agent** Windows Task Scheduler job (at logon, highest privileges, no 3-day limit) and optionally launch the agent immediately.
+
+**Useful options** (when running `C:\kiosk-manager\agent\install_kiosk.ps1` locally or from a USB drive):
+```powershell
+# Pre-fill server URL and API key so each kiosk only asks for KIOSK_ID
+.\install_kiosk.ps1 -ServerUrl "https://kiosk-manager-xxxx.onrender.com" -ApiKey "YOUR_KEY"
+
+# Install in safe dry-run test mode (logs shutdown/reboot instead of executing)
+.\install_kiosk.ps1 -DryRun
+
+# Remove the scheduled task (and optionally delete C:\kiosk-manager)
+.\install_kiosk.ps1 -Uninstall
+```
+
+### Manual Setup
+
 1. **Clone the Repository on the Windows Kiosk**
    ```powershell
    git clone https://github.com/DenRosl/kiosk-manager.git C:\kiosk-manager
