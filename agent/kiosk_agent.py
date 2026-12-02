@@ -65,6 +65,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "shutdown_time_today": "21:00",
     "disable_escape_gestures": True,
     "disable_pinch_zoom": True,
+    "inactivity_reload_minutes": 10,
 }
 
 logging.basicConfig(
@@ -218,6 +219,37 @@ def apply_windows_gesture_policies(disable_escape_gestures: bool) -> bool:
             logger.warning("Failed to restart explorer.exe cleanly: %s", exc)
 
     return any_changed
+
+
+def get_windows_last_input_info() -> tuple[int, float] | None:
+    """
+    Return (last_input_tick_ms, idle_seconds) using Win32 GetLastInputInfo.
+
+    Tracks touch, mouse, and keyboard input across the interactive desktop
+    (including inside cross-origin iframes). Returns None on non-Windows.
+    """
+    if os.name != "nt":
+        return None
+
+    import ctypes
+
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_uint),
+            ("dwTime", ctypes.c_uint32),
+        ]
+
+    try:
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            return None
+        now_tick = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+        elapsed_ms = (now_tick - (lii.dwTime & 0xFFFFFFFF)) & 0xFFFFFFFF
+        return int(lii.dwTime & 0xFFFFFFFF), elapsed_ms / 1000.0
+    except Exception as exc:
+        logger.debug("GetLastInputInfo failed: %s", exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -387,12 +419,20 @@ def _handle_heartbeat_response(
 
     cached_disable_escape = bool(cached.get("disable_escape_gestures", True))
     cached_disable_pinch = bool(cached.get("disable_pinch_zoom", True))
+    cached_inactivity_min = max(0, int(cached.get("inactivity_reload_minutes", 10) or 0))
     new_disable_escape = (
         bool(data["disable_escape_gestures"]) if "disable_escape_gestures" in data else cached_disable_escape
     )
     new_disable_pinch = (
         bool(data["disable_pinch_zoom"]) if "disable_pinch_zoom" in data else cached_disable_pinch
     )
+    if "inactivity_reload_minutes" in data and data["inactivity_reload_minutes"] is not None:
+        try:
+            new_inactivity_min = max(0, int(data["inactivity_reload_minutes"]))
+        except (TypeError, ValueError):
+            new_inactivity_min = cached_inactivity_min
+    else:
+        new_inactivity_min = cached_inactivity_min
 
     updates: dict[str, Any] = {}
     if new_shutdown_time != cached.get("shutdown_time_today"):
@@ -414,6 +454,10 @@ def _handle_heartbeat_response(
         logger.info("Updated disable_pinch_zoom: %s -> %s", cached_disable_pinch, new_disable_pinch)
         updates["disable_pinch_zoom"] = new_disable_pinch
         need_relaunch = True
+
+    if new_inactivity_min != cached_inactivity_min:
+        logger.info("Updated inactivity_reload_minutes: %d -> %d", cached_inactivity_min, new_inactivity_min)
+        updates["inactivity_reload_minutes"] = new_inactivity_min
 
     # Script hash sync: only download custom_js when hash changes.
     cached_hash = cached.get("js_hash")
@@ -667,10 +711,32 @@ def browser_supervisor_loop(
 
                 _navigate_to_target(page, state_store, runtime_status)
 
+                # Track the last input tick that was already followed by a load/reload so
+                # an untouched kiosk does not reload repeatedly in a loop.
+                init_input = get_windows_last_input_info()
+                last_reloaded_input_tick: int | None = init_input[0] if init_input else None
+
                 while not stop_event.is_set():
                     browser = context.browser
                     if (browser is not None and not browser.is_connected()) or page.is_closed():
                         raise PlaywrightError("Browser or page closed unexpectedly.")
+
+                    # Check for user inactivity auto-reload (Windows touch/mouse/keyboard).
+                    inactivity_min = max(0, int(state_store.snapshot().get("inactivity_reload_minutes", 10) or 0))
+                    if inactivity_min > 0:
+                        input_info = get_windows_last_input_info()
+                        if input_info is not None:
+                            last_input_tick, idle_seconds = input_info
+                            if (
+                                last_input_tick != last_reloaded_input_tick
+                                and idle_seconds >= inactivity_min * 60
+                            ):
+                                logger.info(
+                                    "No input detected for %d minute(s); auto-reloading kiosk...",
+                                    inactivity_min,
+                                )
+                                last_reloaded_input_tick = last_input_tick
+                                browser_actions.put("reload")
 
                     # Drain pending actions (priority: relaunch > navigate > reload).
                     action_to_run: str | None = None
@@ -693,6 +759,9 @@ def browser_supervisor_loop(
                         _close_extra_pages(context, page)
                         page.bring_to_front()
                         _navigate_to_target(page, state_store, runtime_status)
+                        cur_input = get_windows_last_input_info()
+                        if cur_input is not None:
+                            last_reloaded_input_tick = cur_input[0]
                     elif action_to_run == "reload":
                         _close_extra_pages(context, page)
                         page.bring_to_front()
@@ -708,6 +777,9 @@ def browser_supervisor_loop(
                             except PlaywrightError as exc:
                                 logger.warning("Reload error (%s); retrying navigation.", exc)
                                 _navigate_to_target(page, state_store, runtime_status)
+                        cur_input = get_windows_last_input_info()
+                        if cur_input is not None:
+                            last_reloaded_input_tick = cur_input[0]
 
                     # Keep current_url fresh for heartbeats.
                     try:

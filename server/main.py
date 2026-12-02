@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from database import (
     ALL_SCHEDULE_KEYS,
+    DEFAULT_INACTIVITY_RELOAD_MINUTES,
     DEFAULT_SHUTDOWN_TIME,
     FIRST_WED_KEY,
     VALID_COMMANDS,
@@ -235,6 +236,7 @@ class HeartbeatResponse(BaseModel):
     command: str | None
     disable_escape_gestures: bool = True
     disable_pinch_zoom: bool = True
+    inactivity_reload_minutes: int = DEFAULT_INACTIVITY_RELOAD_MINUTES
 
 
 class ScriptResponse(BaseModel):
@@ -462,6 +464,23 @@ async def save_kiosk_edits(kiosk_id: str, request: Request):
         "yes",
     }
 
+    raw_inactivity = str(form.get("inactivity_reload_minutes", "")).strip()
+    if raw_inactivity == "":
+        inactivity_reload_minutes = DEFAULT_INACTIVITY_RELOAD_MINUTES
+    else:
+        try:
+            inactivity_reload_minutes = int(raw_inactivity)
+        except ValueError:
+            return RedirectResponse(
+                url=f"/kiosks/{clean_id}/edit?error={quote_plus('Inactivity auto-reload must be a whole number of minutes (0 to disable).')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        if not (0 <= inactivity_reload_minutes <= 1440):
+            return RedirectResponse(
+                url=f"/kiosks/{clean_id}/edit?error={quote_plus('Inactivity auto-reload must be between 0 and 1440 minutes.')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+
     updated = await update_kiosk(
         client=request.app.state.db,
         kiosk_id=clean_id,
@@ -472,6 +491,7 @@ async def save_kiosk_edits(kiosk_id: str, request: Request):
         weekly_schedule=weekly_schedule,
         disable_escape_gestures=disable_escape_gestures,
         disable_pinch_zoom=disable_pinch_zoom,
+        inactivity_reload_minutes=inactivity_reload_minutes,
     )
     if not updated:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kiosk not found.")

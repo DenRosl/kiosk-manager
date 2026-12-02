@@ -111,6 +111,21 @@
               </span>
             </span>
           </label>
+          <div class="field" style="margin-top: 0.25rem; max-width: 260px;">
+            <label for="inactivity_reload_minutes">Inactivity Auto-Reload (minutes)</label>
+            <input
+              id="inactivity_reload_minutes"
+              name="inactivity_reload_minutes"
+              type="number"
+              min="0"
+              max="1440"
+              step="1"
+              value="{{ 10 if kiosk.inactivity_reload_minutes is none else kiosk.inactivity_reload_minutes }}"
+            >
+            <span class="muted" style="font-size: 0.8rem;">
+              Automatically reloads back to the Target URL after this many minutes with no touch/input activity. Set to <code>0</code> to disable.
+            </span>
+          </div>
         </div>
       </div>
 
