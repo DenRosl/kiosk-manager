@@ -155,6 +155,8 @@ async def init_db(client: libsql_client.Client) -> None:
                 js_hash TEXT,
                 default_shutdown_time TEXT NOT NULL DEFAULT '21:00',
                 weekly_shutdown_schedule TEXT,
+                disable_escape_gestures INTEGER NOT NULL DEFAULT 1,
+                disable_pinch_zoom INTEGER NOT NULL DEFAULT 1,
                 pending_command TEXT,
                 pending_command_at TEXT,
                 last_seen TEXT,
@@ -201,6 +203,14 @@ async def init_db(client: libsql_client.Client) -> None:
         alter_stmts.append("ALTER TABLE kiosks ADD COLUMN weekly_shutdown_schedule TEXT")
     if "pending_command_at" not in existing_cols:
         alter_stmts.append("ALTER TABLE kiosks ADD COLUMN pending_command_at TEXT")
+    if "disable_escape_gestures" not in existing_cols:
+        alter_stmts.append(
+            "ALTER TABLE kiosks ADD COLUMN disable_escape_gestures INTEGER NOT NULL DEFAULT 1"
+        )
+    if "disable_pinch_zoom" not in existing_cols:
+        alter_stmts.append(
+            "ALTER TABLE kiosks ADD COLUMN disable_pinch_zoom INTEGER NOT NULL DEFAULT 1"
+        )
     if alter_stmts:
         await client.batch(alter_stmts)
 
@@ -309,6 +319,8 @@ async def get_kiosk(client: libsql_client.Client, kiosk_id: str) -> dict[str, An
             js_hash,
             default_shutdown_time,
             weekly_shutdown_schedule,
+            disable_escape_gestures,
+            disable_pinch_zoom,
             pending_command,
             pending_command_at,
             last_seen,
@@ -395,6 +407,8 @@ async def record_heartbeat_and_pop_command(
             "js_hash": None,
             "default_shutdown_time": DEFAULT_SHUTDOWN_TIME,
             "weekly_shutdown_schedule": None,
+            "disable_escape_gestures": 1,
+            "disable_pinch_zoom": 1,
             "pending_command": None,
             "pending_command_at": None,
         }
@@ -458,11 +472,15 @@ async def record_heartbeat_and_pop_command(
         first_wednesday_today=is_first_wednesday(),
     )
 
+    raw_escape = kiosk.get("disable_escape_gestures")
+    raw_pinch = kiosk.get("disable_pinch_zoom")
     return {
         "target_url": kiosk.get("target_url") or "",
         "js_hash": kiosk.get("js_hash"),
         "shutdown_time_today": shutdown_time_today,
         "command": command,
+        "disable_escape_gestures": True if raw_escape is None else bool(raw_escape),
+        "disable_pinch_zoom": True if raw_pinch is None else bool(raw_pinch),
     }
 
 
@@ -478,6 +496,8 @@ async def list_kiosks(client: libsql_client.Client) -> list[dict[str, Any]]:
             js_hash,
             default_shutdown_time,
             weekly_shutdown_schedule,
+            disable_escape_gestures,
+            disable_pinch_zoom,
             pending_command,
             pending_command_at,
             last_seen,
@@ -498,6 +518,8 @@ async def create_kiosk(
     default_shutdown_time: str = DEFAULT_SHUTDOWN_TIME,
     custom_js: str | None = None,
     weekly_schedule: dict[str, str | None] | None = None,
+    disable_escape_gestures: bool = True,
+    disable_pinch_zoom: bool = True,
 ) -> None:
     """Create a new kiosk entry."""
     clean_js = custom_js if (custom_js and custom_js.strip()) else None
@@ -512,9 +534,11 @@ async def create_kiosk(
             custom_js,
             js_hash,
             default_shutdown_time,
-            weekly_shutdown_schedule
+            weekly_shutdown_schedule,
+            disable_escape_gestures,
+            disable_pinch_zoom
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
             kiosk_id,
@@ -524,6 +548,8 @@ async def create_kiosk(
             js_hash,
             default_shutdown_time or DEFAULT_SHUTDOWN_TIME,
             weekly_json,
+            int(bool(disable_escape_gestures)),
+            int(bool(disable_pinch_zoom)),
         ],
     )
 
@@ -536,6 +562,8 @@ async def update_kiosk(
     default_shutdown_time: str,
     custom_js: str | None,
     weekly_schedule: dict[str, str | None] | None = None,
+    disable_escape_gestures: bool = True,
+    disable_pinch_zoom: bool = True,
 ) -> bool:
     """Update a kiosk's editable fields, weekly schedule overrides, and recalculate js_hash."""
     existing = await get_kiosk(client, kiosk_id)
@@ -554,7 +582,9 @@ async def update_kiosk(
             default_shutdown_time = ?,
             weekly_shutdown_schedule = ?,
             custom_js = ?,
-            js_hash = ?
+            js_hash = ?,
+            disable_escape_gestures = ?,
+            disable_pinch_zoom = ?
         WHERE id = ?
         """,
         [
@@ -564,6 +594,8 @@ async def update_kiosk(
             weekly_json,
             clean_js,
             js_hash,
+            int(bool(disable_escape_gestures)),
+            int(bool(disable_pinch_zoom)),
             kiosk_id,
         ],
     )

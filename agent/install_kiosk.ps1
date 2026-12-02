@@ -220,6 +220,26 @@ if ($Uninstall) {
         Write-Warn "Scheduled task '$TaskName' was not found."
     }
 
+    # Restore Windows touch & Edge gesture defaults if modified by kiosk_agent.py
+    $gesturePolicies = @(
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\EdgeUI"; Name = "AllowEdgeSwipe"; Default = 1 },
+        @{ Path = "HKCU:\Control Panel\Desktop"; Name = "TouchGestureSetting"; Default = 1 },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "KioskSwipeGesturesEnabled"; Default = 1 }
+    )
+    $restoredAny = $false
+    foreach ($policy in $gesturePolicies) {
+        if (Test-Path $policy.Path) {
+            $prop = Get-ItemProperty -Path $policy.Path -Name $policy.Name -ErrorAction SilentlyContinue
+            if ($null -ne $prop) {
+                Set-ItemProperty -Path $policy.Path -Name $policy.Name -Value $policy.Default -Type DWord -ErrorAction SilentlyContinue
+                $restoredAny = $true
+            }
+        }
+    }
+    if ($restoredAny) {
+        Write-Ok "Restored Windows touch and Edge gesture defaults (sign out or reboot to fully apply)."
+    }
+
     if (Test-Path $InstallDir) {
         $removeFiles = Read-Host "Also delete $InstallDir? (y/N)"
         if ($removeFiles -match "^[yY]") {

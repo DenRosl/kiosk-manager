@@ -63,6 +63,8 @@ DEFAULT_STATE: dict[str, Any] = {
     "js_hash": None,
     "custom_js": None,
     "shutdown_time_today": "21:00",
+    "disable_escape_gestures": True,
+    "disable_pinch_zoom": True,
 }
 
 logging.basicConfig(
@@ -141,6 +143,81 @@ def execute_power_command(args: list[str], reason: str) -> None:
         subprocess.run(args, check=False)
     except Exception as exc:
         logger.error("Failed to execute '%s': %s", cmd_str, exc)
+
+
+def apply_windows_gesture_policies(disable_escape_gestures: bool) -> bool:
+    """
+    Apply or revert Windows OS & Edge touch-gesture registry policies.
+
+    Returns True if any registry value changed. Restarts explorer.exe when
+    Windows Shell policies change so edge-swipe rules take effect without a full reboot.
+    """
+    desired_dword = 0 if disable_escape_gestures else 1
+    if DRY_RUN_POWER or os.name != "nt":
+        logger.info(
+            "[DRY RUN / NON-WINDOWS] Would set Windows gesture policies (disable_escape_gestures=%s, dword=%d)",
+            disable_escape_gestures,
+            desired_dword,
+        )
+        return False
+
+    import winreg
+
+    policies: list[tuple[int, str, str, bool]] = [
+        # (hive, subkey, value_name, affects_explorer_shell)
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\EdgeUI", "AllowEdgeSwipe", True),
+        (winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop", "TouchGestureSetting", True),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Edge", "KioskSwipeGesturesEnabled", False),
+    ]
+
+    any_changed = False
+    shell_changed = False
+
+    for hive, subkey, value_name, affects_shell in policies:
+        try:
+            with winreg.CreateKeyEx(hive, subkey, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+                current_val = None
+                try:
+                    current_val, _reg_type = winreg.QueryValueEx(key, value_name)
+                except FileNotFoundError:
+                    current_val = None
+
+                if current_val != desired_dword:
+                    winreg.SetValueEx(key, value_name, 0, winreg.REG_DWORD, desired_dword)
+                    logger.info(
+                        "Updated registry %s\\%s: %s -> %d",
+                        subkey,
+                        value_name,
+                        current_val,
+                        desired_dword,
+                    )
+                    any_changed = True
+                    if affects_shell:
+                        shell_changed = True
+        except PermissionError:
+            logger.warning(
+                "Permission denied updating registry %s\\%s (run agent with highest privileges).",
+                subkey,
+                value_name,
+            )
+        except OSError as exc:
+            logger.warning("Failed to update registry %s\\%s: %s", subkey, value_name, exc)
+
+    if shell_changed:
+        logger.info("Restarting explorer.exe so updated Windows touch gesture policies take effect...")
+        try:
+            subprocess.run(
+                ["taskkill", "/f", "/im", "explorer.exe"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.5)
+            subprocess.Popen(["explorer.exe"])
+        except Exception as exc:
+            logger.warning("Failed to restart explorer.exe cleanly: %s", exc)
+
+    return any_changed
 
 
 # ---------------------------------------------------------------------------
@@ -300,11 +377,22 @@ def _handle_heartbeat_response(
     cached = state_store.snapshot()
     need_navigate = False
     need_reload = False
+    need_relaunch = False
+    escape_policy_changed = False
 
     new_target_url = (data.get("target_url") or "").strip()
     new_shutdown_time = (data.get("shutdown_time_today") or "").strip() or cached["shutdown_time_today"]
     server_js_hash = data.get("js_hash")
     command = data.get("command")
+
+    cached_disable_escape = bool(cached.get("disable_escape_gestures", True))
+    cached_disable_pinch = bool(cached.get("disable_pinch_zoom", True))
+    new_disable_escape = (
+        bool(data["disable_escape_gestures"]) if "disable_escape_gestures" in data else cached_disable_escape
+    )
+    new_disable_pinch = (
+        bool(data["disable_pinch_zoom"]) if "disable_pinch_zoom" in data else cached_disable_pinch
+    )
 
     updates: dict[str, Any] = {}
     if new_shutdown_time != cached.get("shutdown_time_today"):
@@ -315,6 +403,17 @@ def _handle_heartbeat_response(
         logger.info("Updated target_url: %s -> %s", cached.get("target_url"), new_target_url)
         updates["target_url"] = new_target_url
         need_navigate = True
+
+    if new_disable_escape != cached_disable_escape:
+        logger.info("Updated disable_escape_gestures: %s -> %s", cached_disable_escape, new_disable_escape)
+        updates["disable_escape_gestures"] = new_disable_escape
+        escape_policy_changed = True
+        need_relaunch = True
+
+    if new_disable_pinch != cached_disable_pinch:
+        logger.info("Updated disable_pinch_zoom: %s -> %s", cached_disable_pinch, new_disable_pinch)
+        updates["disable_pinch_zoom"] = new_disable_pinch
+        need_relaunch = True
 
     # Script hash sync: only download custom_js when hash changes.
     cached_hash = cached.get("js_hash")
@@ -334,6 +433,9 @@ def _handle_heartbeat_response(
     if updates:
         state_store.update(**updates)
 
+    if escape_policy_changed:
+        apply_windows_gesture_policies(new_disable_escape)
+
     # Handle one-shot remote commands.
     if command == "reboot":
         execute_power_command(["shutdown", "/r", "/t", "5", "/f"], reason="remote reboot command")
@@ -345,7 +447,9 @@ def _handle_heartbeat_response(
         logger.info("Received remote reload command.")
         need_reload = True
 
-    if need_navigate:
+    if need_relaunch:
+        browser_actions.put("relaunch")
+    elif need_navigate:
         browser_actions.put("navigate")
     elif need_reload:
         browser_actions.put("reload")
@@ -382,7 +486,57 @@ def _inject_custom_js(page, state_store: LocalStateStore) -> None:
         logger.warning("Failed to inject custom_js: %s", exc)
 
 
-def _launch_browser_context(playwright):
+def _build_gesture_lockdown_js(disable_escape_gestures: bool, disable_pinch_zoom: bool) -> str | None:
+    """Build a page init script that suppresses browser-level touch escape and/or pinch gestures."""
+    if not disable_escape_gestures and not disable_pinch_zoom:
+        return None
+
+    css_rules: list[str] = []
+    js_parts: list[str] = []
+
+    if disable_escape_gestures:
+        css_rules.append("overscroll-behavior: none !important;")
+        js_parts.append(
+            "window.addEventListener('contextmenu', function(e) { e.preventDefault(); }, { capture: true });"
+            "window.addEventListener('dragstart', function(e) { e.preventDefault(); }, { capture: true });"
+        )
+
+    if disable_pinch_zoom:
+        css_rules.append("touch-action: pan-x pan-y !important;")
+        js_parts.append(
+            "window.addEventListener('touchmove', function(e) {"
+            " if (e.touches && e.touches.length > 1) { e.preventDefault(); }"
+            "}, { passive: false, capture: true });"
+            "window.addEventListener('wheel', function(e) {"
+            " if (e.ctrlKey) { e.preventDefault(); }"
+            "}, { passive: false, capture: true });"
+            "window.addEventListener('gesturestart', function(e) { e.preventDefault(); }, { passive: false, capture: true });"
+        )
+
+    css_text = f"html, body {{ {' '.join(css_rules)} }}"
+    style_injector = (
+        "var injectStyle = function() {"
+        "  if (document.getElementById('__kiosk_gesture_lockdown_style')) return;"
+        "  var s = document.createElement('style');"
+        "  s.id = '__kiosk_gesture_lockdown_style';"
+        f"  s.textContent = {json.dumps(css_text)};"
+        "  (document.head || document.documentElement).appendChild(s);"
+        "};"
+        "if (document.readyState === 'loading') {"
+        "  document.addEventListener('DOMContentLoaded', injectStyle, { once: true });"
+        "} else {"
+        "  injectStyle();"
+        "}"
+    )
+
+    return f"(function(){{ {style_injector} {' '.join(js_parts)} }})();"
+
+
+def _launch_browser_context(
+    playwright,
+    disable_escape_gestures: bool = True,
+    disable_pinch_zoom: bool = True,
+):
     BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     launch_args = [
         "--kiosk",
@@ -395,6 +549,10 @@ def _launch_browser_context(playwright):
         "--autoplay-policy=no-user-gesture-required",
         "--check-for-update-interval=31536000",
     ]
+    if disable_escape_gestures:
+        launch_args.append("--overscroll-history-navigation=0")
+    if disable_pinch_zoom:
+        launch_args.append("--disable-pinch")
     if BROWSER_CHANNEL.lower() == "msedge":
         launch_args.append("--edge-kiosk-type=fullscreen")
 
@@ -476,8 +634,33 @@ def browser_supervisor_loop(
         while not stop_event.is_set():
             context = None
             try:
-                context = _launch_browser_context(playwright)
+                snap = state_store.snapshot()
+                disable_escape = bool(snap.get("disable_escape_gestures", True))
+                disable_pinch = bool(snap.get("disable_pinch_zoom", True))
+
+                context = _launch_browser_context(
+                    playwright,
+                    disable_escape_gestures=disable_escape,
+                    disable_pinch_zoom=disable_pinch,
+                )
+
+                lockdown_js = _build_gesture_lockdown_js(disable_escape, disable_pinch)
+                if lockdown_js:
+                    context.add_init_script(lockdown_js)
+
                 page = context.pages[0] if context.pages else context.new_page()
+
+                if disable_escape:
+                    def _close_popup(new_page, primary=page):
+                        if new_page is primary:
+                            return
+                        try:
+                            new_page.close()
+                            logger.info("Blocked popup/extra browser tab.")
+                        except PlaywrightError:
+                            pass
+
+                    context.on("page", _close_popup)
 
                 # Inject cached custom_js on every page load.
                 page.on("load", lambda _p: _inject_custom_js(page, state_store))
@@ -489,19 +672,24 @@ def browser_supervisor_loop(
                     if (browser is not None and not browser.is_connected()) or page.is_closed():
                         raise PlaywrightError("Browser or page closed unexpectedly.")
 
-                    # Drain pending actions (coalesce multiple reloads/navigates).
+                    # Drain pending actions (priority: relaunch > navigate > reload).
                     action_to_run: str | None = None
                     while True:
                         try:
                             act = browser_actions.get_nowait()
-                            if act == "navigate":
+                            if act == "relaunch":
+                                action_to_run = "relaunch"
+                            elif act == "navigate" and action_to_run != "relaunch":
                                 action_to_run = "navigate"
-                            elif act == "reload" and action_to_run != "navigate":
+                            elif act == "reload" and action_to_run not in ("relaunch", "navigate"):
                                 action_to_run = "reload"
                         except queue.Empty:
                             break
 
-                    if action_to_run == "navigate":
+                    if action_to_run == "relaunch":
+                        logger.info("Relaunching kiosk browser to apply updated gesture lockdown settings...")
+                        break
+                    elif action_to_run == "navigate":
                         _close_extra_pages(context, page)
                         page.bring_to_front()
                         _navigate_to_target(page, state_store, runtime_status)
@@ -566,6 +754,8 @@ def main() -> None:
     )
 
     state_store = LocalStateStore(STATE_FILE)
+    apply_windows_gesture_policies(bool(state_store.snapshot().get("disable_escape_gestures", True)))
+
     runtime_status = RuntimeStatus()
     browser_actions: queue.Queue[str] = queue.Queue()
     stop_event = threading.Event()

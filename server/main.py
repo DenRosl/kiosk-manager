@@ -233,6 +233,8 @@ class HeartbeatResponse(BaseModel):
     js_hash: str | None
     shutdown_time_today: str
     command: str | None
+    disable_escape_gestures: bool = True
+    disable_pinch_zoom: bool = True
 
 
 class ScriptResponse(BaseModel):
@@ -447,6 +449,19 @@ async def save_kiosk_edits(kiosk_id: str, request: Request):
                 )
             weekly_schedule[day] = val
 
+    disable_escape_gestures = str(form.get("disable_escape_gestures", "")).strip().lower() in {
+        "1",
+        "true",
+        "on",
+        "yes",
+    }
+    disable_pinch_zoom = str(form.get("disable_pinch_zoom", "")).strip().lower() in {
+        "1",
+        "true",
+        "on",
+        "yes",
+    }
+
     updated = await update_kiosk(
         client=request.app.state.db,
         kiosk_id=clean_id,
@@ -455,6 +470,8 @@ async def save_kiosk_edits(kiosk_id: str, request: Request):
         default_shutdown_time=default_shutdown,
         custom_js=custom_js,
         weekly_schedule=weekly_schedule,
+        disable_escape_gestures=disable_escape_gestures,
+        disable_pinch_zoom=disable_pinch_zoom,
     )
     if not updated:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kiosk not found.")

@@ -75,6 +75,45 @@
         </div>
       </div>
 
+      <div class="field" style="padding: 0.9rem; background: #fafbfd; border: 1px solid var(--border); border-radius: 8px;">
+        <label style="margin-bottom: 0.15rem;">Touch &amp; Gesture Lockdown</label>
+        <span class="muted" style="margin-bottom: 0.65rem;">
+          Applied automatically on the kiosk's next heartbeat (within ~60s). Changing either setting relaunches the kiosk browser.
+        </span>
+        <div style="display: flex; flex-direction: column; gap: 0.65rem;">
+          <label style="display: flex; align-items: flex-start; gap: 0.55rem; font-weight: 500; cursor: pointer;">
+            <input
+              type="checkbox"
+              name="disable_escape_gestures"
+              value="1"
+              style="width: auto; margin-top: 0.2rem;"
+              {% if kiosk.disable_escape_gestures is none or kiosk.disable_escape_gestures %}checked{% endif %}
+            >
+            <span>
+              Disable escape gestures
+              <span class="muted" style="display: block; font-weight: 400; font-size: 0.8rem;">
+                Blocks Windows screen-edge swipes, Win 11 3-/4-finger touch gestures, Edge swipe navigation, long-press context menus, and popup tabs.
+              </span>
+            </span>
+          </label>
+          <label style="display: flex; align-items: flex-start; gap: 0.55rem; font-weight: 500; cursor: pointer;">
+            <input
+              type="checkbox"
+              name="disable_pinch_zoom"
+              value="1"
+              style="width: auto; margin-top: 0.2rem;"
+              {% if kiosk.disable_pinch_zoom is none or kiosk.disable_pinch_zoom %}checked{% endif %}
+            >
+            <span>
+              Disable pinch-to-zoom
+              <span class="muted" style="display: block; font-weight: 400; font-size: 0.8rem;">
+                Blocks two-finger pinch zoom in the browser. Uncheck for kiosks displaying zoomable content (e.g. ThingLink scenes or maps).
+              </span>
+            </span>
+          </label>
+        </div>
+      </div>
+
       <div class="field">
         <label for="custom_js">Custom JavaScript (injected on every page load)</label>
         <textarea
