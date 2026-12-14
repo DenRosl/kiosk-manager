@@ -106,23 +106,65 @@ def verify_agent_api_key(
         )
 
 
+def _parse_dashboard_users(raw: str) -> dict[str, str]:
+    """Parse comma-separated 'username:password' pairs from DASHBOARD_USERS."""
+    users: dict[str, str] = {}
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item or ":" not in item:
+            continue
+        username, password = item.split(":", 1)
+        clean_user = username.strip().lower()
+        clean_pass = password.strip()
+        if clean_user and clean_pass:
+            users[clean_user] = clean_pass
+    return users
+
+
 def verify_admin_auth(
     credentials: HTTPBasicCredentials = Depends(basic_auth),
 ) -> str:
-    """Protect the web dashboard with HTTP Basic Auth using ADMIN_PASSWORD."""
-    expected_password = os.getenv("ADMIN_PASSWORD", "").strip()
-    if not expected_password:
+    """
+    Protect the web dashboard with HTTP Basic Auth.
+
+    Supports:
+    - DASHBOARD_USERS="alice:pw1,bob:pw2" (individual username:password pairs)
+    - ADMIN_PASSWORD (fallback; accepts any username if DASHBOARD_USERS is unset,
+      or username 'admin' when DASHBOARD_USERS is set)
+    """
+    expected_admin_pw = os.getenv("ADMIN_PASSWORD", "").strip()
+    dashboard_users = _parse_dashboard_users(os.getenv("DASHBOARD_USERS", ""))
+
+    if not expected_admin_pw and not dashboard_users:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server misconfiguration: ADMIN_PASSWORD is not set.",
+            detail="Server misconfiguration: set ADMIN_PASSWORD and/or DASHBOARD_USERS.",
         )
-    if not secrets.compare_digest(credentials.password, expected_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid credentials.",
-            headers={"WWW-Authenticate": 'Basic realm="Kiosk Manager"'},
-        )
-    return credentials.username or "admin"
+
+    req_user = credentials.username.strip()
+    req_user_lower = req_user.lower()
+    req_pass = credentials.password
+
+    if dashboard_users:
+        if req_user_lower in dashboard_users and secrets.compare_digest(
+            req_pass, dashboard_users[req_user_lower]
+        ):
+            return req_user
+        if (
+            expected_admin_pw
+            and req_user_lower == "admin"
+            and "admin" not in dashboard_users
+            and secrets.compare_digest(req_pass, expected_admin_pw)
+        ):
+            return "admin"
+    elif expected_admin_pw and secrets.compare_digest(req_pass, expected_admin_pw):
+        return req_user or "admin"
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid credentials.",
+        headers={"WWW-Authenticate": 'Basic realm="Kiosk Manager"'},
+    )
 
 
 # ---------------------------------------------------------------------------

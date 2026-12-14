@@ -20,6 +20,7 @@ A lightweight, open-source fleet manager for Windows PCs running as public web k
    * Create a free database at [turso.tech](https://turso.tech) and copy your `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`.
 2. **Configure Environment Variables**
    * Copy `.env.example` to `.env` and set `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `AGENT_API_KEY`, and `ADMIN_PASSWORD`.
+   * *(Optional — Multiple Dashboard Users)* Set `DASHBOARD_USERS` (in `.env` locally or Render's **Environment** tab in production) to comma-separated `username:password` pairs (e.g., `DASHBOARD_USERS=alice:pass1,bob:pass2`). Usernames are matched case-insensitively, passwords may contain `:`, and `ADMIN_PASSWORD` continues to work for the `admin` username. To add or revoke a user, update `DASHBOARD_USERS` and redeploy/save.
 3. **Run Locally**
    ```bash
    cd server
