@@ -6,7 +6,8 @@ A lightweight, open-source fleet manager for Windows PCs running as public web k
 * **Fleet Status Monitoring:** Track online/offline status, last check-in time, and active URL across all kiosks.
 * **Remote URL & Script Management:** Change any kiosk's target webpage on demand and inject custom JavaScript on page load (replacing Greasemonkey/Tampermonkey) using hash-based caching so scripts are only downloaded when updated.
 * **Centralized Shutdown Schedules:** Set a default daily shutdown time per kiosk plus date-specific overrides for special events.
-* **Offline Shutdown Fail-Safe:** Each kiosk caches its daily shutdown time locally (`local_state.json`) and shuts down cleanly on schedule even if Wi-Fi or the central server is unreachable before building power is cut.
+* **Offline Shutdown Fail-Safe:** Each kiosk syncs its daily shutdown time to a `SYSTEM`-level Windows Task Scheduler job (`Kiosk Manager Shutdown`) and caches it in `local_state.json`, so it shuts down cleanly on schedule even if Wi-Fi, the central server, or the agent is unreachable before building power is cut.
+* **Touch Gesture Lockdown & Inactivity Auto-Reload:** Per-kiosk controls to disable Windows/Edge escape gestures and pinch-to-zoom, plus automatic reload after configurable inactivity.
 * **Remote Power Controls:** Trigger an on-demand `Reload`, `Reboot`, or `Shutdown` from the web dashboard.
 
 ## Architecture
@@ -53,7 +54,7 @@ The installer will automatically:
 # Install in safe dry-run test mode (logs shutdown/reboot instead of executing)
 .\install_kiosk.ps1 -DryRun
 
-# Remove the scheduled task (and optionally delete C:\kiosk-manager)
+# Remove scheduled tasks, restore gesture defaults, and optionally delete C:\kiosk-manager
 .\install_kiosk.ps1 -Uninstall
 ```
 
@@ -82,4 +83,49 @@ The installer will automatically:
    * **Actions:** New → **Start a program** → Program/script: `C:\kiosk-manager\agent\start_kiosk.bat`
    * **Settings:** Uncheck **Stop the task if it runs longer than 3 days**.
    * On every boot, `start_kiosk.bat` waits briefly for Wi-Fi, runs `git pull --ff-only` (skipping gracefully if offline), and launches `agent\kiosk_agent.py`.
+
+## Uninstalling the Windows Kiosk Agent
+
+### Automated Uninstall (Recommended)
+Open **PowerShell as Administrator** and run:
+```powershell
+C:\kiosk-manager\agent\install_kiosk.ps1 -Uninstall
+```
+This removes both scheduled tasks (`Kiosk Manager Agent` and `Kiosk Manager Shutdown`), restores Windows touch/Edge gesture registry defaults, and prompts whether to delete `C:\kiosk-manager`.
+
+### Manual Uninstall
+If the installer script is unavailable or you prefer to clean up manually, open **PowerShell as Administrator** (e.g. via Chrome Remote Desktop or `Ctrl+Alt+Del` → Task Manager → File → Run new task → `powershell` with administrative privileges):
+
+1. **Stop the Running Agent and Kiosk Browser**
+   * Open **Task Manager** and end the `python.exe` process running `kiosk_agent.py` (stopping it first prevents the supervisor loop from relaunching Edge/Chrome), then close the kiosk browser window (or press `Alt+F4`).
+   * Or via PowerShell:
+     ```powershell
+     Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+       Where-Object { $_.CommandLine -like "*kiosk_agent.py*" } |
+       ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+     ```
+
+2. **Remove the Windows Task Scheduler Jobs**
+   * Open **Task Scheduler** → **Task Scheduler Library**, right-click and delete both **`Kiosk Manager Agent`** and **`Kiosk Manager Shutdown`** (if present).
+   * Or via PowerShell:
+     ```powershell
+     Unregister-ScheduledTask -TaskName "Kiosk Manager Agent" -Confirm:$false -ErrorAction SilentlyContinue
+     Unregister-ScheduledTask -TaskName "Kiosk Manager Shutdown" -Confirm:$false -ErrorAction SilentlyContinue
+     ```
+
+3. **Restore Windows Touch & Edge Gesture Defaults**
+   * If touch gesture lockdown was enabled, reset the three registry values back to `1` (Windows defaults):
+     ```powershell
+     Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\EdgeUI" -Name "AllowEdgeSwipe" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "TouchGestureSetting" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "KioskSwipeGesturesEnabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+     ```
+   * Sign out and back in (or reboot) so Windows Shell and Windows 11 touch gestures pick up the restored defaults.
+
+4. **Delete the Local Files**
+   ```powershell
+   Remove-Item -Path "C:\kiosk-manager" -Recurse -Force
+   ```
+   *(Optional: remove the kiosk entry from the central web dashboard under **Edit Kiosk → Delete Kiosk**.)*
+
 
