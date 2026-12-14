@@ -30,6 +30,7 @@ param(
     [string]$RepoUrl = "https://github.com/DenRosl/kiosk-manager.git",
     [string]$InstallDir = "C:\kiosk-manager",
     [string]$TaskName = "Kiosk Manager Agent",
+    [string]$ShutdownTaskName = "Kiosk Manager Shutdown",
     [string]$ServerUrl = "",
     [string]$KioskId = "",
     [string]$ApiKey = "",
@@ -220,6 +221,12 @@ if ($Uninstall) {
         Write-Warn "Scheduled task '$TaskName' was not found."
     }
 
+    $existingShutdownTask = Get-ScheduledTask -TaskName $ShutdownTaskName -ErrorAction SilentlyContinue
+    if ($existingShutdownTask) {
+        Unregister-ScheduledTask -TaskName $ShutdownTaskName -Confirm:$false
+        Write-Ok "Removed scheduled task '$ShutdownTaskName'."
+    }
+
     # Restore Windows touch & Edge gesture defaults if modified by kiosk_agent.py
     $gesturePolicies = @(
         @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\EdgeUI"; Name = "AllowEdgeSwipe"; Default = 1 },
@@ -361,11 +368,9 @@ $envLines = @(
 if ($DryRun) {
     $envLines += @(
         "",
-        "# Dry-run test mode (remove these 4 lines for production)",
+        "# Dry-run test mode (remove these 2 lines for production)",
         "DRY_RUN_POWER=true",
-        "HEARTBEAT_INTERVAL_SEC=15",
-        "SHUTDOWN_CHECK_INTERVAL_SEC=10",
-        "SHUTDOWN_STARTUP_GRACE_SEC=20"
+        "HEARTBEAT_INTERVAL_SEC=15"
     )
 }
 

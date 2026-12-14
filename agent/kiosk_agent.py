@@ -6,7 +6,7 @@ Features:
 - Local config & custom_js cache in local_state.json (atomic writes)
 - Fullscreen Chromium/Edge kiosk mode via Playwright with custom_js injection on every page load
 - Self-healing browser relaunch on crash/close (reports 'browser_error')
-- Offline 30s shutdown fail-safe loop (executes 'shutdown /s /t 30 /f' even if offline)
+- Windows Task Scheduler daily shutdown job (SYSTEM-level 'shutdown.exe /s /t 30 /f', synced on boot & heartbeat changes)
 - Remote commands: reload, reboot, shutdown
 """
 
@@ -49,8 +49,7 @@ AGENT_API_KEY = os.getenv("AGENT_API_KEY", "").strip()
 # Optional tuning via environment variables
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "msedge").strip()  # 'msedge', 'chrome', or '' for bundled chromium
 HEARTBEAT_INTERVAL_SEC = int(os.getenv("HEARTBEAT_INTERVAL_SEC", "60"))
-SHUTDOWN_CHECK_INTERVAL_SEC = int(os.getenv("SHUTDOWN_CHECK_INTERVAL_SEC", "30"))
-SHUTDOWN_STARTUP_GRACE_SEC = int(os.getenv("SHUTDOWN_STARTUP_GRACE_SEC", "180"))
+SHUTDOWN_TASK_NAME = os.getenv("SHUTDOWN_TASK_NAME", "Kiosk Manager Shutdown").strip() or "Kiosk Manager Shutdown"
 HTTP_TIMEOUT_SEC = int(os.getenv("HTTP_TIMEOUT_SEC", "20"))
 DRY_RUN_POWER = os.getenv("DRY_RUN_POWER", "").strip().lower() in {"1", "true", "yes"}
 
@@ -253,7 +252,7 @@ def get_windows_last_input_info() -> tuple[int, float] | None:
 
 
 # ---------------------------------------------------------------------------
-# Offline Shutdown Fail-Safe Thread (30s Clock Check)
+# Windows Task Scheduler Daily Shutdown Sync
 # ---------------------------------------------------------------------------
 
 
@@ -270,30 +269,72 @@ def parse_hhmm(value: str | None) -> tuple[int, int] | None:
     return None
 
 
-def shutdown_failsafe_loop(state_store: LocalStateStore, stop_event: threading.Event) -> None:
-    """Check local clock every 30s against cached shutdown_time_today, even when offline."""
-    if SHUTDOWN_STARTUP_GRACE_SEC > 0:
-        logger.info(
-            "Shutdown fail-safe waiting %ds startup grace period before enforcing schedule...",
-            SHUTDOWN_STARTUP_GRACE_SEC,
-        )
-        if stop_event.wait(SHUTDOWN_STARTUP_GRACE_SEC):
-            return
+def sync_windows_shutdown_task(shutdown_time: str | None) -> bool:
+    """
+    Create or update the Windows Task Scheduler daily shutdown task.
 
-    shutdown_triggered = False
-    while not stop_event.is_set():
-        state = state_store.snapshot()
-        parsed = parse_hhmm(state.get("shutdown_time_today"))
-        if parsed and not shutdown_triggered:
-            now = datetime.now()
-            target_hour, target_min = parsed
-            if (now.hour, now.minute) >= (target_hour, target_min):
-                shutdown_triggered = True
-                execute_power_command(
-                    ["shutdown", "/s", "/t", "30", "/f"],
-                    reason=f"scheduled shutdown ({target_hour:02d}:{target_min:02d})",
-                )
-        stop_event.wait(SHUTDOWN_CHECK_INTERVAL_SEC)
+    Runs as NT AUTHORITY\\SYSTEM with StartWhenAvailable disabled so:
+    - Scheduled shutdowns still fire even if kiosk_agent.py is closed or no user is logged on.
+    - Booting a kiosk after closing time for maintenance will not immediately trigger a missed shutdown.
+    """
+    parsed = parse_hhmm(shutdown_time)
+    if not parsed:
+        logger.warning("Invalid shutdown_time '%s'; skipping Task Scheduler sync.", shutdown_time)
+        return False
+
+    hour, minute = parsed
+    hhmm = f"{hour:02d}:{minute:02d}"
+
+    if DRY_RUN_POWER or os.name != "nt":
+        logger.info(
+            "[DRY RUN / NON-WINDOWS] Would sync Windows Scheduled Task '%s' to %s daily (shutdown.exe /s /t 30 /f)",
+            SHUTDOWN_TASK_NAME,
+            hhmm,
+        )
+        return False
+
+    escaped_task_name = SHUTDOWN_TASK_NAME.replace("'", "''")
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$taskName = '{escaped_task_name}'; "
+        "$action = New-ScheduledTaskAction -Execute 'shutdown.exe' -Argument '/s /t 30 /f'; "
+        f"$trigger = New-ScheduledTaskTrigger -Daily -At '{hhmm}'; "
+        "$principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; "
+        "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; "
+        "Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal "
+        "-Settings $settings -Description 'Daily kiosk shutdown managed by Kiosk Manager.' -Force | Out-Null"
+    )
+
+    try:
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                ps_script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode == 0:
+            logger.info("Synced Windows Scheduled Task '%s' to %s daily.", SHUTDOWN_TASK_NAME, hhmm)
+            return True
+        err_msg = (result.stderr or result.stdout or "").strip()
+        logger.error(
+            "Failed to sync Windows Scheduled Task '%s' (exit %d): %s",
+            SHUTDOWN_TASK_NAME,
+            result.returncode,
+            err_msg,
+        )
+        return False
+    except Exception as exc:
+        logger.error("Error syncing Windows Scheduled Task '%s': %s", SHUTDOWN_TASK_NAME, exc)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +452,7 @@ def _handle_heartbeat_response(
     need_reload = False
     need_relaunch = False
     escape_policy_changed = False
+    shutdown_time_changed = False
 
     new_target_url = (data.get("target_url") or "").strip()
     new_shutdown_time = (data.get("shutdown_time_today") or "").strip() or cached["shutdown_time_today"]
@@ -438,6 +480,7 @@ def _handle_heartbeat_response(
     if new_shutdown_time != cached.get("shutdown_time_today"):
         logger.info("Updated shutdown_time_today: %s -> %s", cached.get("shutdown_time_today"), new_shutdown_time)
         updates["shutdown_time_today"] = new_shutdown_time
+        shutdown_time_changed = True
 
     if new_target_url != (cached.get("target_url") or ""):
         logger.info("Updated target_url: %s -> %s", cached.get("target_url"), new_target_url)
@@ -476,6 +519,9 @@ def _handle_heartbeat_response(
 
     if updates:
         state_store.update(**updates)
+
+    if shutdown_time_changed:
+        sync_windows_shutdown_task(new_shutdown_time)
 
     if escape_policy_changed:
         apply_windows_gesture_policies(new_disable_escape)
@@ -826,18 +872,14 @@ def main() -> None:
     )
 
     state_store = LocalStateStore(STATE_FILE)
-    apply_windows_gesture_policies(bool(state_store.snapshot().get("disable_escape_gestures", True)))
+    initial_state = state_store.snapshot()
+    apply_windows_gesture_policies(bool(initial_state.get("disable_escape_gestures", True)))
+    sync_windows_shutdown_task(initial_state.get("shutdown_time_today"))
 
     runtime_status = RuntimeStatus()
     browser_actions: queue.Queue[str] = queue.Queue()
     stop_event = threading.Event()
 
-    shutdown_thread = threading.Thread(
-        target=shutdown_failsafe_loop,
-        args=(state_store, stop_event),
-        name="shutdown-failsafe",
-        daemon=True,
-    )
     heartbeat_thread = threading.Thread(
         target=heartbeat_loop,
         args=(state_store, runtime_status, browser_actions, stop_event),
@@ -845,7 +887,6 @@ def main() -> None:
         daemon=True,
     )
 
-    shutdown_thread.start()
     heartbeat_thread.start()
 
     try:
