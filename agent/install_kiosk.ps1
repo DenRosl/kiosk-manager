@@ -13,6 +13,10 @@
     irm https://raw.githubusercontent.com/DenRosl/kiosk-manager/main/agent/install_kiosk.ps1 | iex
 
 .EXAMPLE
+    # Remote one-liner with pre-filled server URL and API key:
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/DenRosl/kiosk-manager/main/agent/install_kiosk.ps1))) -ServerUrl "https://kiosk-manager-xxxx.onrender.com" -ApiKey "YOUR_KEY"
+
+.EXAMPLE
     # Pre-fill server URL and API key (e.g., from a USB stick across 15-20 kiosks):
     .\install_kiosk.ps1 -ServerUrl "https://kiosk-manager-xxxx.onrender.com" -ApiKey "YOUR_KEY"
 

@@ -41,6 +41,12 @@ Open **PowerShell as Administrator** on the Windows 10/11 kiosk (logged into the
 irm https://raw.githubusercontent.com/DenRosl/kiosk-manager/main/agent/install_kiosk.ps1 | iex
 ```
 
+To pre-fill `-ServerUrl` and `-ApiKey` in the remote one-liner (so each kiosk only prompts for `KIOSK_ID`), wrap `irm` in `[scriptblock]::Create(...)` so PowerShell passes the flags to the installer instead of `irm`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/DenRosl/kiosk-manager/main/agent/install_kiosk.ps1))) -ServerUrl "https://kiosk-manager-xxxx.onrender.com" -ApiKey "YOUR_KEY"
+```
+
 The installer will automatically:
 1. Install **Git** and **Python 3.11+** via `winget` if missing.
 2. Clone (or update) this repo into `C:\kiosk-manager`.
