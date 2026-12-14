@@ -64,6 +64,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "shutdown_time_today": "21:00",
     "disable_escape_gestures": True,
     "disable_pinch_zoom": True,
+    "zoom_reset_seconds": 30,
     "inactivity_reload_minutes": 10,
 }
 
@@ -461,6 +462,7 @@ def _handle_heartbeat_response(
 
     cached_disable_escape = bool(cached.get("disable_escape_gestures", True))
     cached_disable_pinch = bool(cached.get("disable_pinch_zoom", True))
+    cached_zoom_reset_sec = max(0, int(cached.get("zoom_reset_seconds", 30) or 0))
     cached_inactivity_min = max(0, int(cached.get("inactivity_reload_minutes", 10) or 0))
     new_disable_escape = (
         bool(data["disable_escape_gestures"]) if "disable_escape_gestures" in data else cached_disable_escape
@@ -468,6 +470,13 @@ def _handle_heartbeat_response(
     new_disable_pinch = (
         bool(data["disable_pinch_zoom"]) if "disable_pinch_zoom" in data else cached_disable_pinch
     )
+    if "zoom_reset_seconds" in data and data["zoom_reset_seconds"] is not None:
+        try:
+            new_zoom_reset_sec = max(0, int(data["zoom_reset_seconds"]))
+        except (TypeError, ValueError):
+            new_zoom_reset_sec = cached_zoom_reset_sec
+    else:
+        new_zoom_reset_sec = cached_zoom_reset_sec
     if "inactivity_reload_minutes" in data and data["inactivity_reload_minutes"] is not None:
         try:
             new_inactivity_min = max(0, int(data["inactivity_reload_minutes"]))
@@ -497,6 +506,10 @@ def _handle_heartbeat_response(
         logger.info("Updated disable_pinch_zoom: %s -> %s", cached_disable_pinch, new_disable_pinch)
         updates["disable_pinch_zoom"] = new_disable_pinch
         need_relaunch = True
+
+    if new_zoom_reset_sec != cached_zoom_reset_sec:
+        logger.info("Updated zoom_reset_seconds: %d -> %d", cached_zoom_reset_sec, new_zoom_reset_sec)
+        updates["zoom_reset_seconds"] = new_zoom_reset_sec
 
     if new_inactivity_min != cached_inactivity_min:
         logger.info("Updated inactivity_reload_minutes: %d -> %d", cached_inactivity_min, new_inactivity_min)
@@ -702,6 +715,32 @@ def _close_extra_pages(context, primary_page) -> int:
     return closed
 
 
+def _get_visual_viewport_scale(page) -> float:
+    """Return the browser's current visual viewport pinch-zoom scale (1.0 when unzoomed)."""
+    try:
+        val = page.evaluate(
+            "() => (window.visualViewport && typeof window.visualViewport.scale === 'number')"
+            " ? window.visualViewport.scale : 1"
+        )
+        return float(val) if val is not None else 1.0
+    except (PlaywrightError, TypeError, ValueError):
+        return 1.0
+
+
+def _reset_browser_zoom(cdp, page) -> bool:
+    """Reset browser visual viewport pinch-zoom back to 1.0 via CDP without reloading."""
+    if cdp is None:
+        return False
+    try:
+        cdp.send("Emulation.resetPageScaleFactor")
+        if abs(_get_visual_viewport_scale(page) - 1.0) > 0.02:
+            cdp.send("Emulation.setPageScaleFactor", {"pageScaleFactor": 1})
+        return True
+    except PlaywrightError as exc:
+        logger.warning("Failed to reset browser zoom via CDP: %s", exc)
+        return False
+
+
 def _navigate_to_target(page, state_store: LocalStateStore, runtime_status: RuntimeStatus) -> None:
     target_url = (state_store.snapshot().get("target_url") or "").strip()
     url_to_open = target_url or _waiting_page_url()
@@ -740,6 +779,13 @@ def browser_supervisor_loop(
 
                 page = context.pages[0] if context.pages else context.new_page()
 
+                cdp = None
+                if not disable_pinch:
+                    try:
+                        cdp = context.new_cdp_session(page)
+                    except PlaywrightError as exc:
+                        logger.warning("Could not open CDP session for zoom auto-reset: %s", exc)
+
                 if disable_escape:
                     def _close_popup(new_page, primary=page):
                         if new_page is primary:
@@ -762,27 +808,63 @@ def browser_supervisor_loop(
                 init_input = get_windows_last_input_info()
                 last_reloaded_input_tick: int | None = init_input[0] if init_input else None
 
+                # Track pinch-zoom inactivity so zoomed pages snap back to 1.0x after delay.
+                zoom_idle_since: float | None = None
+                last_zoom_scale: float = 1.0
+                last_zoom_input_tick: int | None = init_input[0] if init_input else None
+
                 while not stop_event.is_set():
                     browser = context.browser
                     if (browser is not None and not browser.is_connected()) or page.is_closed():
                         raise PlaywrightError("Browser or page closed unexpectedly.")
 
+                    snap_now = state_store.snapshot()
+                    inactivity_min = max(0, int(snap_now.get("inactivity_reload_minutes", 10) or 0))
+                    zoom_reset_sec = max(0, int(snap_now.get("zoom_reset_seconds", 30) or 0))
+                    input_info = (
+                        get_windows_last_input_info()
+                        if (inactivity_min > 0 or (not disable_pinch and zoom_reset_sec > 0))
+                        else None
+                    )
+
                     # Check for user inactivity auto-reload (Windows touch/mouse/keyboard).
-                    inactivity_min = max(0, int(state_store.snapshot().get("inactivity_reload_minutes", 10) or 0))
-                    if inactivity_min > 0:
-                        input_info = get_windows_last_input_info()
-                        if input_info is not None:
-                            last_input_tick, idle_seconds = input_info
-                            if (
-                                last_input_tick != last_reloaded_input_tick
-                                and idle_seconds >= inactivity_min * 60
-                            ):
+                    if inactivity_min > 0 and input_info is not None:
+                        last_input_tick, idle_seconds = input_info
+                        if (
+                            last_input_tick != last_reloaded_input_tick
+                            and idle_seconds >= inactivity_min * 60
+                        ):
+                            logger.info(
+                                "No input detected for %d minute(s); auto-reloading kiosk...",
+                                inactivity_min,
+                            )
+                            last_reloaded_input_tick = last_input_tick
+                            browser_actions.put("reload")
+
+                    # Check for pinch-zoom auto-reset when pinch-to-zoom is allowed.
+                    if not disable_pinch and zoom_reset_sec > 0 and cdp is not None:
+                        scale = _get_visual_viewport_scale(page)
+                        if abs(scale - 1.0) > 0.02:
+                            cur_tick = input_info[0] if input_info is not None else None
+                            scale_changed = abs(scale - last_zoom_scale) > 0.01
+                            input_changed = cur_tick is not None and cur_tick != last_zoom_input_tick
+                            if zoom_idle_since is None or scale_changed or input_changed:
+                                zoom_idle_since = time.monotonic()
+                                last_zoom_scale = scale
+                                last_zoom_input_tick = cur_tick
+                            elif time.monotonic() - zoom_idle_since >= zoom_reset_sec:
                                 logger.info(
-                                    "No input detected for %d minute(s); auto-reloading kiosk...",
-                                    inactivity_min,
+                                    "Browser zoomed to %.2fx for %ds with no input; resetting zoom to 1.0x...",
+                                    scale,
+                                    zoom_reset_sec,
                                 )
-                                last_reloaded_input_tick = last_input_tick
-                                browser_actions.put("reload")
+                                _reset_browser_zoom(cdp, page)
+                                zoom_idle_since = None
+                                last_zoom_scale = 1.0
+                                last_zoom_input_tick = cur_tick
+                        else:
+                            zoom_idle_since = None
+                            last_zoom_scale = 1.0
 
                     # Drain pending actions (priority: relaunch > navigate > reload).
                     action_to_run: str | None = None
@@ -805,9 +887,12 @@ def browser_supervisor_loop(
                         _close_extra_pages(context, page)
                         page.bring_to_front()
                         _navigate_to_target(page, state_store, runtime_status)
+                        zoom_idle_since = None
+                        last_zoom_scale = 1.0
                         cur_input = get_windows_last_input_info()
                         if cur_input is not None:
                             last_reloaded_input_tick = cur_input[0]
+                            last_zoom_input_tick = cur_input[0]
                     elif action_to_run == "reload":
                         _close_extra_pages(context, page)
                         page.bring_to_front()
@@ -823,9 +908,12 @@ def browser_supervisor_loop(
                             except PlaywrightError as exc:
                                 logger.warning("Reload error (%s); retrying navigation.", exc)
                                 _navigate_to_target(page, state_store, runtime_status)
+                        zoom_idle_since = None
+                        last_zoom_scale = 1.0
                         cur_input = get_windows_last_input_info()
                         if cur_input is not None:
                             last_reloaded_input_tick = cur_input[0]
+                            last_zoom_input_tick = cur_input[0]
 
                     # Keep current_url fresh for heartbeats.
                     try:

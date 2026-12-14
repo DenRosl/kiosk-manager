@@ -22,6 +22,7 @@ from database import (
     ALL_SCHEDULE_KEYS,
     DEFAULT_INACTIVITY_RELOAD_MINUTES,
     DEFAULT_SHUTDOWN_TIME,
+    DEFAULT_ZOOM_RESET_SECONDS,
     FIRST_WED_KEY,
     VALID_COMMANDS,
     WEEKDAY_KEYS,
@@ -236,6 +237,7 @@ class HeartbeatResponse(BaseModel):
     command: str | None
     disable_escape_gestures: bool = True
     disable_pinch_zoom: bool = True
+    zoom_reset_seconds: int = DEFAULT_ZOOM_RESET_SECONDS
     inactivity_reload_minutes: int = DEFAULT_INACTIVITY_RELOAD_MINUTES
 
 
@@ -464,6 +466,23 @@ async def save_kiosk_edits(kiosk_id: str, request: Request):
         "yes",
     }
 
+    raw_zoom_reset = str(form.get("zoom_reset_seconds", "")).strip()
+    if raw_zoom_reset == "":
+        zoom_reset_seconds = DEFAULT_ZOOM_RESET_SECONDS
+    else:
+        try:
+            zoom_reset_seconds = int(raw_zoom_reset)
+        except ValueError:
+            return RedirectResponse(
+                url=f"/kiosks/{clean_id}/edit?error={quote_plus('Zoom auto-reset delay must be a whole number of seconds (0 to disable).')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        if not (0 <= zoom_reset_seconds <= 3600):
+            return RedirectResponse(
+                url=f"/kiosks/{clean_id}/edit?error={quote_plus('Zoom auto-reset delay must be between 0 and 3600 seconds.')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+
     raw_inactivity = str(form.get("inactivity_reload_minutes", "")).strip()
     if raw_inactivity == "":
         inactivity_reload_minutes = DEFAULT_INACTIVITY_RELOAD_MINUTES
@@ -491,6 +510,7 @@ async def save_kiosk_edits(kiosk_id: str, request: Request):
         weekly_schedule=weekly_schedule,
         disable_escape_gestures=disable_escape_gestures,
         disable_pinch_zoom=disable_pinch_zoom,
+        zoom_reset_seconds=zoom_reset_seconds,
         inactivity_reload_minutes=inactivity_reload_minutes,
     )
     if not updated:

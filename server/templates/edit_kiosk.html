@@ -98,6 +98,7 @@
           </label>
           <label style="display: flex; align-items: flex-start; gap: 0.55rem; font-weight: 500; cursor: pointer;">
             <input
+              id="disable_pinch_zoom"
               type="checkbox"
               name="disable_pinch_zoom"
               value="1"
@@ -111,6 +112,31 @@
               </span>
             </span>
           </label>
+          <div id="zoom_reset_field" class="field" style="margin-left: 1.5rem; max-width: 280px;">
+            <label for="zoom_reset_seconds">Zoom Auto-Reset Delay (seconds)</label>
+            <input
+              id="zoom_reset_seconds"
+              name="zoom_reset_seconds"
+              type="number"
+              min="0"
+              max="3600"
+              step="1"
+              value="{{ 30 if kiosk.zoom_reset_seconds is none else kiosk.zoom_reset_seconds }}"
+            >
+            <span class="muted" style="font-size: 0.8rem;">
+              Applies when pinch-to-zoom is allowed. Resets zoom back to 100% after this many seconds of inactivity. Set to <code>0</code> to disable.
+            </span>
+          </div>
+          <script>
+            (function () {
+              var cb = document.getElementById("disable_pinch_zoom");
+              var box = document.getElementById("zoom_reset_field");
+              if (!cb || !box) return;
+              function sync() { box.style.opacity = cb.checked ? "0.5" : "1"; }
+              cb.addEventListener("change", sync);
+              sync();
+            })();
+          </script>
           <div class="field" style="margin-top: 0.25rem; max-width: 260px;">
             <label for="inactivity_reload_minutes">Inactivity Auto-Reload (minutes)</label>
             <input
