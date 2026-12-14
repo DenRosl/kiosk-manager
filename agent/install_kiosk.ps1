@@ -254,6 +254,28 @@ if ($Uninstall) {
         Write-Ok "Restored Windows touch, Edge gesture, and post-update OOBE defaults (sign out or reboot to fully apply)."
     }
 
+    # Remove Windows Update download-only policy overrides if set by kiosk_agent.py
+    $wuPolicies = @(
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"; Name = "NoAutoUpdate" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"; Name = "AUOptions" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"; Name = "NoAutoRebootWithLoggedOnUsers" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"; Name = "DeferFeatureUpdates" },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"; Name = "DeferFeatureUpdatesPeriodInDays" }
+    )
+    $removedWu = $false
+    foreach ($policy in $wuPolicies) {
+        if (Test-Path $policy.Path) {
+            $prop = Get-ItemProperty -Path $policy.Path -Name $policy.Name -ErrorAction SilentlyContinue
+            if ($null -ne $prop) {
+                Remove-ItemProperty -Path $policy.Path -Name $policy.Name -ErrorAction SilentlyContinue
+                $removedWu = $true
+            }
+        }
+    }
+    if ($removedWu) {
+        Write-Ok "Restored default Windows Update policy."
+    }
+
     if (Test-Path $InstallDir) {
         $removeFiles = Read-Host "Also delete $InstallDir? (y/N)"
         if ($removeFiles -match "^[yY]") {

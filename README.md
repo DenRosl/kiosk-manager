@@ -7,8 +7,9 @@ A lightweight, open-source fleet manager for Windows PCs running as public web k
 * **Remote URL & Script Management:** Change any kiosk's target webpage on demand and inject custom JavaScript on page load (replacing Greasemonkey/Tampermonkey) using hash-based caching so scripts are only downloaded when updated.
 * **Centralized Shutdown Schedules:** Set a default daily shutdown time per kiosk plus date-specific overrides for special events.
 * **Offline Shutdown Fail-Safe:** Each kiosk syncs its daily shutdown time to a `SYSTEM`-level Windows Task Scheduler job (`Kiosk Manager Shutdown`) and caches it in `local_state.json`, so it shuts down cleanly on schedule even if Wi-Fi, the central server, or the agent is unreachable before building power is cut.
-* **Touch Gesture Lockdown & Inactivity Auto-Reload:** Per-kiosk controls to disable Windows/Edge escape gestures and pinch-to-zoom, plus automatic reload after configurable inactivity.
-* **Remote Power Controls:** Trigger an on-demand `Reload`, `Reboot`, or `Shutdown` from the web dashboard.
+* **Touch Gesture Lockdown & Inactivity Auto-Reload:** Per-kiosk controls to disable Windows/Edge escape gestures and pinch-to-zoom (with customizable zoom auto-reset), plus automatic reload after configurable inactivity.
+* **Controlled Windows Updates:** Sets Windows Update to download-only mode (no mid-day auto-reboots or surprise updates before nightly power cuts) with on-demand **Install Windows Updates** controls per kiosk or fleet-wide.
+* **Remote Power Controls:** Trigger an on-demand `Reload`, `Reboot`, `Shutdown`, or `Update` from the web dashboard.
 
 ## Architecture
 * **Central Server (`server/`):** Python + FastAPI + Jinja2/HTMX backed by **Turso** (hosted libSQL) and hosted on **Render**.
@@ -126,6 +127,8 @@ If the installer script is unavailable or you prefer to clean up manually, open 
      Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications" -Name "ToastEnabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
      Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent" -Name "DisableSoftLanding" -Value 0 -Type DWord -ErrorAction SilentlyContinue
      Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent" -Name "DisableWindowsConsumerFeatures" -Value 0 -Type DWord -ErrorAction SilentlyContinue
+     Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU" -Name "NoAutoUpdate","AUOptions","NoAutoRebootWithLoggedOnUsers" -ErrorAction SilentlyContinue
+     Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" -Name "DeferFeatureUpdates","DeferFeatureUpdatesPeriodInDays" -ErrorAction SilentlyContinue
      ```
    * Sign out and back in (or reboot) so Windows Shell and Windows 11 touch gestures pick up the restored defaults.
 

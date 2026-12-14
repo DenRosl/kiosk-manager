@@ -24,7 +24,7 @@ load_dotenv(_SERVER_DIR / ".env")
 DEFAULT_SHUTDOWN_TIME = "21:00"
 DEFAULT_INACTIVITY_RELOAD_MINUTES = 10
 DEFAULT_ZOOM_RESET_SECONDS = 30
-VALID_COMMANDS = frozenset({"reload", "reboot", "shutdown"})
+VALID_COMMANDS = frozenset({"reload", "reboot", "shutdown", "update"})
 COMMAND_TTL = timedelta(minutes=10)
 FLEET_COMMAND_ONLINE_WINDOW = timedelta(minutes=5)
 WEEKDAY_KEYS: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")

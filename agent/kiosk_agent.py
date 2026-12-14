@@ -335,6 +335,217 @@ def apply_windows_power_settings() -> None:
         logger.warning("Applied Windows power settings with %d non-zero powercfg call(s).", failed)
 
 
+def apply_windows_update_policies() -> bool:
+    """
+    Configure Windows Update in download-only mode (AUOptions=3) so kiosks never
+    auto-install or auto-reboot mid-day or right before nightly building power cuts.
+
+    Feature updates are deferred 180 days so on-demand maintenance installs security
+    patches without triggering surprise major OS upgrades.
+    """
+    if DRY_RUN_POWER or os.name != "nt":
+        logger.info("[DRY RUN / NON-WINDOWS] Would apply Windows Update download-only registry policies")
+        return False
+
+    import winreg
+
+    settings: list[tuple[int, str, str, int]] = [
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+            "NoAutoUpdate",
+            0,
+        ),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+            "AUOptions",
+            3,  # Auto download and notify for install (no auto-install / no auto-reboot)
+        ),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+            "NoAutoRebootWithLoggedOnUsers",
+            1,
+        ),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+            "DeferFeatureUpdates",
+            1,
+        ),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+            "DeferFeatureUpdatesPeriodInDays",
+            180,
+        ),
+    ]
+
+    any_changed = False
+    for hive, subkey, value_name, desired_dword in settings:
+        try:
+            with winreg.CreateKeyEx(hive, subkey, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+                current_val = None
+                try:
+                    current_val, _reg_type = winreg.QueryValueEx(key, value_name)
+                except FileNotFoundError:
+                    current_val = None
+
+                if current_val != desired_dword:
+                    winreg.SetValueEx(key, value_name, 0, winreg.REG_DWORD, desired_dword)
+                    logger.info(
+                        "Updated registry %s\\%s: %s -> %d",
+                        subkey,
+                        value_name,
+                        current_val,
+                        desired_dword,
+                    )
+                    any_changed = True
+        except PermissionError:
+            logger.warning(
+                "Permission denied updating registry %s\\%s (run agent with highest privileges).",
+                subkey,
+                value_name,
+            )
+        except OSError as exc:
+            logger.warning("Failed to update registry %s\\%s: %s", subkey, value_name, exc)
+
+    return any_changed
+
+
+_WINDOWS_UPDATE_LOCK = threading.Lock()
+
+
+def _run_windows_updates_worker(runtime_status: RuntimeStatus | None) -> None:
+    """Search, download, and install pending Windows Updates via WUA COM API, rebooting if required."""
+    try:
+        if runtime_status is not None:
+            runtime_status.set(status="updating")
+
+        if DRY_RUN_POWER or os.name != "nt":
+            logger.warning(
+                "[DRY RUN / NON-WINDOWS] Would search, download, install Windows Updates, and reboot if required."
+            )
+            if runtime_status is not None:
+                runtime_status.set(status="ok")
+            return
+
+        logger.info("Starting on-demand Windows Update installation...")
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "$sysInfo = New-Object -ComObject Microsoft.Update.SystemInfo; "
+            "$session = New-Object -ComObject Microsoft.Update.Session; "
+            "$searcher = $session.CreateUpdateSearcher(); "
+            "$searchResult = $searcher.Search(\"IsInstalled=0 and Type='Software' and IsHidden=0\"); "
+            "$toDownload = New-Object -ComObject Microsoft.Update.UpdateColl; "
+            "$toInstall = New-Object -ComObject Microsoft.Update.UpdateColl; "
+            "foreach ($u in $searchResult.Updates) { "
+            "  if ($u.InstallationBehavior.CanRequestUserInput) { continue } "
+            "  if (-not $u.EulaAccepted) { $u.AcceptEula() } "
+            "  if (-not $u.IsDownloaded) { [void]$toDownload.Add($u) } "
+            "  [void]$toInstall.Add($u) "
+            "} "
+            "if ($toDownload.Count -gt 0) { "
+            "  $downloader = $session.CreateUpdateDownloader(); "
+            "  $downloader.Updates = $toDownload; "
+            "  [void]$downloader.Download() "
+            "} "
+            "$ready = New-Object -ComObject Microsoft.Update.UpdateColl; "
+            "foreach ($u in $toInstall) { if ($u.IsDownloaded) { [void]$ready.Add($u) } } "
+            "$installedCount = 0; "
+            "$rebootRequired = [bool]$sysInfo.RebootRequired; "
+            "$resultCode = 0; "
+            "if ($ready.Count -gt 0) { "
+            "  $installer = $session.CreateUpdateInstaller(); "
+            "  $installer.Updates = $ready; "
+            "  $installer.AllowSourcePrompts = $false; "
+            "  $res = $installer.Install(); "
+            "  $resultCode = [int]$res.ResultCode; "
+            "  $rebootRequired = $rebootRequired -or [bool]$res.RebootRequired; "
+            "  for ($i = 0; $i -lt $ready.Count; $i++) { "
+            "    if ($res.GetUpdateResult($i).ResultCode -eq 2) { $installedCount++ } "
+            "  } "
+            "} "
+            "Write-Output ('FOUND=' + $searchResult.Updates.Count); "
+            "Write-Output ('INSTALLED=' + $installedCount); "
+            "Write-Output ('RESULT_CODE=' + $resultCode); "
+            "Write-Output ('REBOOT_REQUIRED=' + $rebootRequired.ToString().ToLower())"
+        )
+
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                ps_script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3600,
+            check=False,
+        )
+
+        if proc.returncode != 0:
+            err_detail = (proc.stderr or proc.stdout or "").strip()
+            logger.error("Windows Update failed (exit %d): %s", proc.returncode, err_detail)
+            if runtime_status is not None:
+                runtime_status.set(status="update_error")
+            return
+
+        kv: dict[str, str] = {}
+        for line in (proc.stdout or "").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+
+        found = kv.get("FOUND", "0")
+        installed = kv.get("INSTALLED", "0")
+        result_code = kv.get("RESULT_CODE", "0")
+        reboot_required = kv.get("REBOOT_REQUIRED", "false").lower() == "true"
+
+        logger.info(
+            "Windows Update finished: found=%s installed=%s result_code=%s reboot_required=%s",
+            found,
+            installed,
+            result_code,
+            reboot_required,
+        )
+
+        if reboot_required:
+            execute_power_command(
+                ["shutdown", "/r", "/t", "10", "/f"],
+                reason="Windows Updates installed (reboot required)",
+            )
+        elif runtime_status is not None:
+            runtime_status.set(status="ok")
+    except Exception as exc:
+        logger.error("Unexpected error during Windows Update run: %s", exc)
+        if runtime_status is not None:
+            runtime_status.set(status="update_error")
+    finally:
+        _WINDOWS_UPDATE_LOCK.release()
+
+
+def trigger_windows_updates_async(runtime_status: RuntimeStatus | None = None) -> bool:
+    """Start an on-demand Windows Update run in a background thread if one is not already active."""
+    if not _WINDOWS_UPDATE_LOCK.acquire(blocking=False):
+        logger.info("Windows Update run already in progress; ignoring duplicate update command.")
+        return False
+
+    worker = threading.Thread(
+        target=_run_windows_updates_worker,
+        args=(runtime_status,),
+        name="windows-update-worker",
+        daemon=True,
+    )
+    worker.start()
+    return True
+
+
 def get_windows_last_input_info() -> tuple[int, float] | None:
     """
     Return (last_input_tick_ms, idle_seconds) using Win32 GetLastInputInfo.
@@ -546,7 +757,14 @@ def heartbeat_loop(
             else:
                 resp.raise_for_status()
                 data = resp.json()
-                _handle_heartbeat_response(data, state_store, session, headers, browser_actions)
+                _handle_heartbeat_response(
+                    data,
+                    state_store,
+                    session,
+                    headers,
+                    browser_actions,
+                    runtime_status=runtime_status,
+                )
         except (requests.Timeout, requests.ConnectionError) as exc:
             logger.warning("Heartbeat network/timeout error (%s); retrying in %ds.", exc, HEARTBEAT_INTERVAL_SEC)
         except Exception as exc:
@@ -561,6 +779,7 @@ def _handle_heartbeat_response(
     session: requests.Session,
     headers: dict[str, str],
     browser_actions: queue.Queue[str],
+    runtime_status: RuntimeStatus | None = None,
 ) -> None:
     cached = state_store.snapshot()
     need_navigate = False
@@ -660,6 +879,9 @@ def _handle_heartbeat_response(
     if command == "shutdown":
         execute_power_command(["shutdown", "/s", "/t", "5", "/f"], reason="remote shutdown command")
         return
+    if command == "update":
+        logger.info("Received remote Windows Update command.")
+        trigger_windows_updates_async(runtime_status)
     if command == "reload":
         logger.info("Received remote reload command.")
         need_reload = True
@@ -1082,6 +1304,7 @@ def main() -> None:
     apply_windows_gesture_policies(bool(initial_state.get("disable_escape_gestures", True)))
     apply_windows_oobe_suppression()
     apply_windows_power_settings()
+    apply_windows_update_policies()
     sync_windows_shutdown_task(initial_state.get("shutdown_time_today"))
 
     runtime_status = RuntimeStatus()

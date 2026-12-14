@@ -177,6 +177,25 @@
     </form>
   </section>
 
+  <section class="card">
+    <div class="card-header" style="margin-bottom: 0.5rem;">
+      <div>
+        <h2>Maintenance</h2>
+        <span class="muted">
+          Windows Update is configured in download-only mode (no surprise mid-day reboots). Install pending Windows Updates on demand and reboot if required.
+        </span>
+      </div>
+      <form
+        action="/kiosks/{{ kiosk.id }}/command/update"
+        method="post"
+        data-confirm="Install pending Windows Updates on {{ kiosk.name }} ({{ kiosk.id }}) and reboot if required?"
+        onsubmit="return confirm(this.dataset.confirm);"
+      >
+        <button type="submit" class="btn btn-warn">Install Windows Updates</button>
+      </form>
+    </div>
+  </section>
+
   <section class="card" style="border-color: #fecaca;">
     <div class="card-header" style="margin-bottom: 0.5rem;">
       <div>
