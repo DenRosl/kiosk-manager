@@ -224,12 +224,12 @@ def apply_windows_gesture_policies(disable_escape_gestures: bool) -> bool:
 def apply_windows_oobe_suppression() -> bool:
     """
     Disable post-update Windows SCOOBE ("Let's finish setting up your device"),
-    Welcome Experience, and Microsoft 365 / OneDrive setup nag screens.
+    Welcome Experience, Microsoft 365 / OneDrive setup nags, and toast notifications.
 
     Returns True if any registry value was updated.
     """
     if DRY_RUN_POWER or os.name != "nt":
-        logger.info("[DRY RUN / NON-WINDOWS] Would apply Windows post-update OOBE/nag suppression registry keys")
+        logger.info("[DRY RUN / NON-WINDOWS] Would apply Windows OOBE & toast notification suppression registry keys")
         return False
 
     import winreg
@@ -252,6 +252,12 @@ def apply_windows_oobe_suppression() -> bool:
             winreg.HKEY_CURRENT_USER,
             r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
             "SubscribedContent-338389Enabled",
+            0,
+        ),
+        (
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\PushNotifications",
+            "ToastEnabled",
             0,
         ),
         (
@@ -298,6 +304,35 @@ def apply_windows_oobe_suppression() -> bool:
             logger.warning("Failed to update registry %s\\%s: %s", subkey, value_name, exc)
 
     return any_changed
+
+
+def apply_windows_power_settings() -> None:
+    """Ensure Windows never turns off the display, sleeps, or hibernates."""
+    if DRY_RUN_POWER or os.name != "nt":
+        logger.info("[DRY RUN / NON-WINDOWS] Would set Windows powercfg display/sleep/hibernate timeouts to Never (0)")
+        return
+
+    powercfg_cmds = [
+        ["powercfg", "/change", "monitor-timeout-ac", "0"],
+        ["powercfg", "/change", "monitor-timeout-dc", "0"],
+        ["powercfg", "/change", "standby-timeout-ac", "0"],
+        ["powercfg", "/change", "standby-timeout-dc", "0"],
+        ["powercfg", "/change", "hibernate-timeout-ac", "0"],
+        ["powercfg", "/change", "hibernate-timeout-dc", "0"],
+    ]
+    failed = 0
+    for cmd in powercfg_cmds:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+            if res.returncode != 0:
+                failed += 1
+        except Exception as exc:
+            logger.warning("Failed to run '%s': %s", " ".join(cmd), exc)
+            failed += 1
+    if failed == 0:
+        logger.info("Verified Windows power settings: never turn off display, sleep, or hibernate.")
+    else:
+        logger.warning("Applied Windows power settings with %d non-zero powercfg call(s).", failed)
 
 
 def get_windows_last_input_info() -> tuple[int, float] | None:
@@ -966,6 +1001,8 @@ def browser_supervisor_loop(
                         _close_extra_pages(context, page)
                         page.bring_to_front()
                         _navigate_to_target(page, state_store, runtime_status)
+                        if not disable_pinch and cdp is not None:
+                            _reset_browser_zoom(cdp, page)
                         zoom_idle_since = None
                         last_zoom_scale = 1.0
                         cur_input = get_windows_last_input_info()
@@ -987,6 +1024,8 @@ def browser_supervisor_loop(
                             except PlaywrightError as exc:
                                 logger.warning("Reload error (%s); retrying navigation.", exc)
                                 _navigate_to_target(page, state_store, runtime_status)
+                        if not disable_pinch and cdp is not None:
+                            _reset_browser_zoom(cdp, page)
                         zoom_idle_since = None
                         last_zoom_scale = 1.0
                         cur_input = get_windows_last_input_info()
@@ -1042,6 +1081,7 @@ def main() -> None:
     initial_state = state_store.snapshot()
     apply_windows_gesture_policies(bool(initial_state.get("disable_escape_gestures", True)))
     apply_windows_oobe_suppression()
+    apply_windows_power_settings()
     sync_windows_shutdown_task(initial_state.get("shutdown_time_today"))
 
     runtime_status = RuntimeStatus()

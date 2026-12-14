@@ -45,7 +45,7 @@ The installer will automatically:
 2. Clone (or update) this repo into `C:\kiosk-manager`.
 3. Create `agent\.venv` and install Python dependencies.
 4. Prompt for `SERVER_URL`, `KIOSK_ID` (defaults to the PC's hostname), and `AGENT_API_KEY`, and write `agent\.env`.
-5. Register the **Kiosk Manager Agent** Windows Task Scheduler job (at logon, highest privileges, no 3-day limit) and optionally launch the agent immediately.
+5. Register the **Kiosk Manager Agent** Windows Task Scheduler job (at logon, highest privileges, no 3-day limit), set display/sleep/hibernate timeouts to **Never**, check whether **Windows Auto-Logon** is enabled (offering to configure it if not), and optionally launch the agent immediately.
 
 **Useful options** (when running `C:\kiosk-manager\agent\install_kiosk.ps1` locally or from a USB drive):
 ```powershell
@@ -123,6 +123,7 @@ If the installer script is unavailable or you prefer to clean up manually, open 
      Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement" -Name "ScoobeSystemSettingEnabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
      Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" -Name "SubscribedContent-310093Enabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
      Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" -Name "SubscribedContent-338389Enabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications" -Name "ToastEnabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
      Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent" -Name "DisableSoftLanding" -Value 0 -Type DWord -ErrorAction SilentlyContinue
      Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent" -Name "DisableWindowsConsumerFeatures" -Value 0 -Type DWord -ErrorAction SilentlyContinue
      ```

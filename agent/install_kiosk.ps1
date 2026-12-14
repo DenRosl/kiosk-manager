@@ -36,6 +36,7 @@ param(
     [string]$ApiKey = "",
     [string]$BrowserChannel = "msedge",
     [string]$TaskUser = "",
+    [switch]$SkipAutoLogon,
     [switch]$DryRun,
     [switch]$NoLaunch,
     [switch]$Uninstall
@@ -235,6 +236,7 @@ if ($Uninstall) {
         @{ Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement"; Name = "ScoobeSystemSettingEnabled"; Default = 1 },
         @{ Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"; Name = "SubscribedContent-310093Enabled"; Default = 1 },
         @{ Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"; Name = "SubscribedContent-338389Enabled"; Default = 1 },
+        @{ Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications"; Name = "ToastEnabled"; Default = 1 },
         @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent"; Name = "DisableSoftLanding"; Default = 0 },
         @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent"; Name = "DisableWindowsConsumerFeatures"; Default = 0 }
     )
@@ -411,6 +413,72 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 Write-Ok "Registered scheduled task '$TaskName' for user '$targetUser'."
+
+# ---------------------------------------------------------------------------
+# Power Settings (Never Sleep / Never Turn Off Display) & Auto-Logon Check
+# ---------------------------------------------------------------------------
+
+if (-not $DryRun) {
+    Write-Step "Configuring power settings (never sleep / never turn off display)..."
+    & powercfg /change monitor-timeout-ac 0
+    & powercfg /change monitor-timeout-dc 0
+    & powercfg /change standby-timeout-ac 0
+    & powercfg /change standby-timeout-dc 0
+    & powercfg /change hibernate-timeout-ac 0
+    & powercfg /change hibernate-timeout-dc 0
+    Write-Ok "Set display, sleep, and hibernate timeouts to Never."
+
+    if (-not $SkipAutoLogon) {
+        Write-Step "Checking Windows Auto-Logon..."
+        $winlogonPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+        $winlogon = Get-ItemProperty -Path $winlogonPath -ErrorAction SilentlyContinue
+        $autoEnabled = ($winlogon.AutoAdminLogon -eq "1") -and (-not [string]::IsNullOrWhiteSpace($winlogon.DefaultUserName))
+
+        if ($autoEnabled) {
+            Write-Ok "Windows Auto-Logon is already enabled for '$($winlogon.DefaultUserName)'."
+        } else {
+            Write-Warn "Windows Auto-Logon is NOT currently enabled (required so reboots boot straight to the kiosk)."
+            $enableAuto = Read-Host "Enable Windows Auto-Logon for '$targetUser' now? (Y/n)"
+            if ([string]::IsNullOrWhiteSpace($enableAuto) -or $enableAuto -match "^[yY]") {
+                $logonDomain = $env:USERDOMAIN
+                $logonUser = $env:USERNAME
+                if ($targetUser -match "^([^\\]+)\\(.+)$") {
+                    $logonDomain = $Matches[1]
+                    $logonUser = $Matches[2]
+                } elseif ($targetUser) {
+                    $logonUser = $targetUser
+                }
+
+                $secPwd = Read-Host "Enter Windows password for '$logonDomain\$logonUser' (leave blank if passwordless)" -AsSecureString
+                $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secPwd)
+                try {
+                    $plainPwd = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+                } finally {
+                    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+                }
+
+                # Ensure Windows 11 does not require Windows Hello PIN over password auto-logon
+                $pwLessPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device"
+                if (Test-Path $pwLessPath) {
+                    Set-ItemProperty -Path $pwLessPath -Name "DevicePasswordLessBuildVersion" -Value 0 -Type DWord -ErrorAction SilentlyContinue
+                }
+
+                Set-ItemProperty -Path $winlogonPath -Name "AutoAdminLogon" -Value "1" -Type String
+                Set-ItemProperty -Path $winlogonPath -Name "DefaultDomainName" -Value $logonDomain -Type String
+                Set-ItemProperty -Path $winlogonPath -Name "DefaultUserName" -Value $logonUser -Type String
+                if ([string]::IsNullOrEmpty($plainPwd)) {
+                    Remove-ItemProperty -Path $winlogonPath -Name "DefaultPassword" -ErrorAction SilentlyContinue
+                } else {
+                    Set-ItemProperty -Path $winlogonPath -Name "DefaultPassword" -Value $plainPwd -Type String
+                }
+                $plainPwd = $null
+                Write-Ok "Enabled Windows Auto-Logon for '$logonDomain\$logonUser'."
+            } else {
+                Write-Warn "Skipped Auto-Logon setup. You can enable it later via Sysinternals Autologon or netplwiz."
+            }
+        }
+    }
+}
 
 # ---------------------------------------------------------------------------
 # Finish & Optional Immediate Launch
