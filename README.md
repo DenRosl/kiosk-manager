@@ -114,12 +114,17 @@ If the installer script is unavailable or you prefer to clean up manually, open 
      Unregister-ScheduledTask -TaskName "Kiosk Manager Shutdown" -Confirm:$false -ErrorAction SilentlyContinue
      ```
 
-3. **Restore Windows Touch & Edge Gesture Defaults**
-   * If touch gesture lockdown was enabled, reset the three registry values back to `1` (Windows defaults):
+3. **Restore Windows Touch, Edge Gesture & Post-Update OOBE Defaults**
+   * Reset the registry values modified by `kiosk_agent.py` back to Windows defaults:
      ```powershell
      Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\EdgeUI" -Name "AllowEdgeSwipe" -Value 1 -Type DWord -ErrorAction SilentlyContinue
      Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "TouchGestureSetting" -Value 1 -Type DWord -ErrorAction SilentlyContinue
      Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "KioskSwipeGesturesEnabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement" -Name "ScoobeSystemSettingEnabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" -Name "SubscribedContent-310093Enabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" -Name "SubscribedContent-338389Enabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent" -Name "DisableSoftLanding" -Value 0 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent" -Name "DisableWindowsConsumerFeatures" -Value 0 -Type DWord -ErrorAction SilentlyContinue
      ```
    * Sign out and back in (or reboot) so Windows Shell and Windows 11 touch gestures pick up the restored defaults.
 

@@ -221,6 +221,85 @@ def apply_windows_gesture_policies(disable_escape_gestures: bool) -> bool:
     return any_changed
 
 
+def apply_windows_oobe_suppression() -> bool:
+    """
+    Disable post-update Windows SCOOBE ("Let's finish setting up your device"),
+    Welcome Experience, and Microsoft 365 / OneDrive setup nag screens.
+
+    Returns True if any registry value was updated.
+    """
+    if DRY_RUN_POWER or os.name != "nt":
+        logger.info("[DRY RUN / NON-WINDOWS] Would apply Windows post-update OOBE/nag suppression registry keys")
+        return False
+
+    import winreg
+
+    settings: list[tuple[int, str, str, int]] = [
+        # (hive, subkey, value_name, desired_dword)
+        (
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement",
+            "ScoobeSystemSettingEnabled",
+            0,
+        ),
+        (
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            "SubscribedContent-310093Enabled",
+            0,
+        ),
+        (
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            "SubscribedContent-338389Enabled",
+            0,
+        ),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+            "DisableSoftLanding",
+            1,
+        ),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+            "DisableWindowsConsumerFeatures",
+            1,
+        ),
+    ]
+
+    any_changed = False
+    for hive, subkey, value_name, desired_dword in settings:
+        try:
+            with winreg.CreateKeyEx(hive, subkey, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+                current_val = None
+                try:
+                    current_val, _reg_type = winreg.QueryValueEx(key, value_name)
+                except FileNotFoundError:
+                    current_val = None
+
+                if current_val != desired_dword:
+                    winreg.SetValueEx(key, value_name, 0, winreg.REG_DWORD, desired_dword)
+                    logger.info(
+                        "Updated registry %s\\%s: %s -> %d",
+                        subkey,
+                        value_name,
+                        current_val,
+                        desired_dword,
+                    )
+                    any_changed = True
+        except PermissionError:
+            logger.warning(
+                "Permission denied updating registry %s\\%s (run agent with highest privileges).",
+                subkey,
+                value_name,
+            )
+        except OSError as exc:
+            logger.warning("Failed to update registry %s\\%s: %s", subkey, value_name, exc)
+
+    return any_changed
+
+
 def get_windows_last_input_info() -> tuple[int, float] | None:
     """
     Return (last_input_tick_ms, idle_seconds) using Win32 GetLastInputInfo.
@@ -962,6 +1041,7 @@ def main() -> None:
     state_store = LocalStateStore(STATE_FILE)
     initial_state = state_store.snapshot()
     apply_windows_gesture_policies(bool(initial_state.get("disable_escape_gestures", True)))
+    apply_windows_oobe_suppression()
     sync_windows_shutdown_task(initial_state.get("shutdown_time_today"))
 
     runtime_status = RuntimeStatus()

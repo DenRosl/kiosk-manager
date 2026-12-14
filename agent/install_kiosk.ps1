@@ -227,11 +227,16 @@ if ($Uninstall) {
         Write-Ok "Removed scheduled task '$ShutdownTaskName'."
     }
 
-    # Restore Windows touch & Edge gesture defaults if modified by kiosk_agent.py
+    # Restore Windows touch, Edge gesture, and post-update OOBE defaults if modified by kiosk_agent.py
     $gesturePolicies = @(
         @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\EdgeUI"; Name = "AllowEdgeSwipe"; Default = 1 },
         @{ Path = "HKCU:\Control Panel\Desktop"; Name = "TouchGestureSetting"; Default = 1 },
-        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "KioskSwipeGesturesEnabled"; Default = 1 }
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "KioskSwipeGesturesEnabled"; Default = 1 },
+        @{ Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement"; Name = "ScoobeSystemSettingEnabled"; Default = 1 },
+        @{ Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"; Name = "SubscribedContent-310093Enabled"; Default = 1 },
+        @{ Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"; Name = "SubscribedContent-338389Enabled"; Default = 1 },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent"; Name = "DisableSoftLanding"; Default = 0 },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent"; Name = "DisableWindowsConsumerFeatures"; Default = 0 }
     )
     $restoredAny = $false
     foreach ($policy in $gesturePolicies) {
@@ -244,7 +249,7 @@ if ($Uninstall) {
         }
     }
     if ($restoredAny) {
-        Write-Ok "Restored Windows touch and Edge gesture defaults (sign out or reboot to fully apply)."
+        Write-Ok "Restored Windows touch, Edge gesture, and post-update OOBE defaults (sign out or reboot to fully apply)."
     }
 
     if (Test-Path $InstallDir) {
