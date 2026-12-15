@@ -1,5 +1,5 @@
 """
-Windows Kiosk Agent for Kiosk Manager (v0.1.0 MVP).
+Windows Kiosk Agent for Kiosk Manager (v1.0.0).
 
 Features:
 - Pull-based 60s heartbeat to central server (with 5-30s startup jitter & Render cold-start tolerance)
