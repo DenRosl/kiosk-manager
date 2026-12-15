@@ -18,7 +18,12 @@
     <div class="card-header">
       <div>
         <h2>Kiosk Fleet</h2>
-        <span class="muted">Auto-refreshes every 15 seconds. Online = heartbeat within the last 3 minutes.</span>
+        <span class="muted">
+          Auto-refreshes every 30s while active (pauses in background or after 10m idle). Online = heartbeat within the last 3 minutes.
+        </span>
+        <span id="poll-paused-badge" class="badge badge-pending" style="display: none; margin-left: 0.4rem;">
+          Auto-refresh paused (idle)
+        </span>
       </div>
       <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
         <button
@@ -141,4 +146,67 @@
 
     {% include "partials/overrides_list.html" %}
   </section>
+
+  <script>
+    (function () {
+      var POLL_MS = 30000;
+      var IDLE_MS = 10 * 60 * 1000;
+      var lastActivity = Date.now();
+      var lastPoll = Date.now();
+      var paused = false;
+      var badge = document.getElementById("poll-paused-badge");
+
+      function setPaused(state) {
+        if (paused === state) return;
+        paused = state;
+        if (badge) badge.style.display = paused ? "inline-block" : "none";
+      }
+
+      function triggerPoll() {
+        lastPoll = Date.now();
+        if (window.htmx) {
+          window.htmx.trigger(document.body, "kioskPoll");
+        }
+      }
+
+      function onActivity() {
+        var wasPaused = paused;
+        lastActivity = Date.now();
+        if (wasPaused && document.visibilityState === "visible") {
+          setPaused(false);
+          if (Date.now() - lastPoll >= 5000) {
+            triggerPoll();
+          }
+        }
+      }
+
+      ["mousemove", "mousedown", "keydown", "touchstart", "scroll"].forEach(function (ev) {
+        window.addEventListener(ev, onActivity, { passive: true });
+      });
+
+      document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "visible") {
+          lastActivity = Date.now();
+          setPaused(false);
+          if (Date.now() - lastPoll >= 5000) {
+            triggerPoll();
+          }
+        }
+      });
+
+      setInterval(function () {
+        if (document.visibilityState !== "visible") {
+          return;
+        }
+        if (Date.now() - lastActivity >= IDLE_MS) {
+          setPaused(true);
+          return;
+        }
+        setPaused(false);
+        if (Date.now() - lastPoll >= POLL_MS) {
+          triggerPoll();
+        }
+      }, 5000);
+    })();
+  </script>
 {% endblock %}

@@ -1,7 +1,7 @@
 <div
   id="kiosks-table-container"
   hx-get="/partials/kiosks"
-  hx-trigger="every 15s, overridesChanged from:body"
+  hx-trigger="kioskPoll from:body, overridesChanged from:body"
   hx-swap="outerHTML"
 >
   <div style="display: flex; gap: 0.6rem; margin-bottom: 0.85rem; flex-wrap: wrap;">
