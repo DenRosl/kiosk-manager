@@ -111,6 +111,8 @@ If the installer script is unavailable or you prefer to clean up manually, open 
      Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
        Where-Object { $_.CommandLine -like "*kiosk_agent.py*" } |
        ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+     # If the taskbar stays hidden after force-killing the agent, restart Explorer:
+     Stop-Process -Name explorer -Force; Start-Process explorer.exe
      ```
 
 2. **Remove the Windows Task Scheduler Jobs**

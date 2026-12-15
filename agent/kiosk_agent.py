@@ -12,6 +12,7 @@ Features:
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -52,6 +53,7 @@ HEARTBEAT_INTERVAL_SEC = int(os.getenv("HEARTBEAT_INTERVAL_SEC", "60"))
 SHUTDOWN_TASK_NAME = os.getenv("SHUTDOWN_TASK_NAME", "Kiosk Manager Shutdown").strip() or "Kiosk Manager Shutdown"
 HTTP_TIMEOUT_SEC = int(os.getenv("HTTP_TIMEOUT_SEC", "20"))
 DRY_RUN_POWER = os.getenv("DRY_RUN_POWER", "").strip().lower() in {"1", "true", "yes"}
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 STATE_FILE = AGENT_DIR / "local_state.json"
 LOG_FILE = AGENT_DIR / "kiosk_agent.log"
@@ -146,6 +148,51 @@ def execute_power_command(args: list[str], reason: str) -> None:
         logger.error("Failed to execute '%s': %s", cmd_str, exc)
 
 
+def set_windows_taskbar_visible(visible: bool) -> None:
+    """Show or hide the Windows taskbar (primary + secondary monitors) without killing explorer.exe."""
+    if DRY_RUN_POWER or os.name != "nt":
+        return
+
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    sw_cmd = 5 if visible else 0  # SW_SHOW = 5, SW_HIDE = 0
+
+    try:
+        hwnd = user32.FindWindowW("Shell_TrayWnd", None)
+        if hwnd:
+            is_vis = bool(user32.IsWindowVisible(hwnd))
+            if is_vis != visible:
+                user32.ShowWindow(hwnd, sw_cmd)
+
+        # Also handle taskbars on secondary displays if present
+        sec_hwnd = 0
+        while True:
+            sec_hwnd = user32.FindWindowExW(0, sec_hwnd, "Shell_SecondaryTrayWnd", None)
+            if not sec_hwnd:
+                break
+            is_vis = bool(user32.IsWindowVisible(sec_hwnd))
+            if is_vis != visible:
+                user32.ShowWindow(sec_hwnd, sw_cmd)
+    except Exception as exc:
+        logger.debug("Failed to toggle Windows taskbar visibility (visible=%s): %s", visible, exc)
+
+
+def minimize_own_console_window() -> None:
+    """Minimize the cmd/Python console window on Windows so it never steals focus from the kiosk browser."""
+    if DRY_RUN_POWER or os.name != "nt":
+        return
+
+    import ctypes
+
+    try:
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE = 6
+    except Exception as exc:
+        logger.debug("Failed to minimize agent console window: %s", exc)
+
+
 def apply_windows_gesture_policies(disable_escape_gestures: bool) -> bool:
     """
     Apply or revert Windows OS & Edge touch-gesture registry policies.
@@ -212,12 +259,15 @@ def apply_windows_gesture_policies(disable_escape_gestures: bool) -> bool:
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                creationflags=_NO_WINDOW_FLAGS,
             )
             time.sleep(0.5)
             subprocess.Popen(["explorer.exe"])
+            time.sleep(1.5)
         except Exception as exc:
             logger.warning("Failed to restart explorer.exe cleanly: %s", exc)
 
+    set_windows_taskbar_visible(not disable_escape_gestures)
     return any_changed
 
 
@@ -323,7 +373,14 @@ def apply_windows_power_settings() -> None:
     failed = 0
     for cmd in powercfg_cmds:
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                creationflags=_NO_WINDOW_FLAGS,
+            )
             if res.returncode != 0:
                 failed += 1
         except Exception as exc:
@@ -487,6 +544,7 @@ def _run_windows_updates_worker(runtime_status: RuntimeStatus | None) -> None:
             text=True,
             timeout=3600,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
 
         if proc.returncode != 0:
@@ -646,6 +704,7 @@ def sync_windows_shutdown_task(shutdown_time: str | None) -> bool:
             text=True,
             timeout=30,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         if result.returncode == 0:
             logger.info("Synced Windows Scheduled Task '%s' to %s daily.", SHUTDOWN_TASK_NAME, hhmm)
@@ -1077,6 +1136,23 @@ def _reset_browser_zoom(cdp, page) -> bool:
         return False
 
 
+def _ensure_browser_fullscreen(cdp) -> None:
+    """Force true OS fullscreen via CDP in case Edge/Chromium ignores --start-fullscreen."""
+    if cdp is None:
+        return
+    try:
+        win = cdp.send("Browser.getWindowForTarget")
+        window_id = win.get("windowId")
+        current_state = (win.get("bounds") or {}).get("windowState")
+        if window_id is not None and current_state != "fullscreen":
+            cdp.send(
+                "Browser.setWindowBounds",
+                {"windowId": window_id, "bounds": {"windowState": "fullscreen"}},
+            )
+    except PlaywrightError as exc:
+        logger.debug("Could not enforce fullscreen via CDP: %s", exc)
+
+
 def _navigate_to_target(page, state_store: LocalStateStore, runtime_status: RuntimeStatus) -> None:
     target_url = (state_store.snapshot().get("target_url") or "").strip()
     url_to_open = target_url or _waiting_page_url()
@@ -1116,11 +1192,10 @@ def browser_supervisor_loop(
                 page = context.pages[0] if context.pages else context.new_page()
 
                 cdp = None
-                if not disable_pinch:
-                    try:
-                        cdp = context.new_cdp_session(page)
-                    except PlaywrightError as exc:
-                        logger.warning("Could not open CDP session for zoom auto-reset: %s", exc)
+                try:
+                    cdp = context.new_cdp_session(page)
+                except PlaywrightError as exc:
+                    logger.warning("Could not open CDP session for fullscreen/zoom management: %s", exc)
 
                 if disable_escape:
                     def _close_popup(new_page, primary=page):
@@ -1138,6 +1213,13 @@ def browser_supervisor_loop(
                 page.on("load", lambda _p: _inject_custom_js(page, state_store))
 
                 _navigate_to_target(page, state_store, runtime_status)
+                _ensure_browser_fullscreen(cdp)
+                try:
+                    page.bring_to_front()
+                except PlaywrightError:
+                    pass
+                set_windows_taskbar_visible(not disable_escape)
+                last_taskbar_check_mono = time.monotonic()
 
                 # Track the last input tick that was already followed by a load/reload so
                 # an untouched kiosk does not reload repeatedly in a loop.
@@ -1155,6 +1237,10 @@ def browser_supervisor_loop(
                         raise PlaywrightError("Browser or page closed unexpectedly.")
 
                     snap_now = state_store.snapshot()
+                    if disable_escape and (time.monotonic() - last_taskbar_check_mono) >= 5.0:
+                        set_windows_taskbar_visible(False)
+                        last_taskbar_check_mono = time.monotonic()
+
                     inactivity_min = max(0, int(snap_now.get("inactivity_reload_minutes", 10) or 0))
                     zoom_reset_sec = max(0, int(snap_now.get("zoom_reset_seconds", 30) or 0))
                     input_info = (
@@ -1299,6 +1385,9 @@ def main() -> None:
         SERVER_URL or "UNSET",
     )
 
+    atexit.register(lambda: set_windows_taskbar_visible(True))
+    minimize_own_console_window()
+
     state_store = LocalStateStore(STATE_FILE)
     initial_state = state_store.snapshot()
     apply_windows_gesture_policies(bool(initial_state.get("disable_escape_gestures", True)))
@@ -1326,6 +1415,7 @@ def main() -> None:
         logger.info("Shutting down Kiosk Agent (KeyboardInterrupt).")
     finally:
         stop_event.set()
+        set_windows_taskbar_visible(True)
 
 
 if __name__ == "__main__":

@@ -280,6 +280,32 @@ if ($Uninstall) {
         Write-Ok "Restored default Windows Update policy."
     }
 
+    # Ensure the Windows taskbar is visible in case the agent was forcefully terminated
+    try {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class KioskTaskbarHelper {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowExW(IntPtr hwndParent, IntPtr hwndChildAfter, string lpszClass, string lpszWindow);
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}
+"@ -ErrorAction SilentlyContinue
+        $tray = [KioskTaskbarHelper]::FindWindowW("Shell_TrayWnd", $null)
+        if ($tray -ne [IntPtr]::Zero) { [void][KioskTaskbarHelper]::ShowWindow($tray, 5) }
+        $sec = [IntPtr]::Zero
+        while ($true) {
+            $sec = [KioskTaskbarHelper]::FindWindowExW([IntPtr]::Zero, $sec, "Shell_SecondaryTrayWnd", $null)
+            if ($sec -eq [IntPtr]::Zero) { break }
+            [void][KioskTaskbarHelper]::ShowWindow($sec, 5)
+        }
+    } catch {
+        # Best effort; restarting explorer.exe or signing out also restores the taskbar
+    }
+
     if (Test-Path $InstallDir) {
         $removeFiles = Read-Host "Also delete $InstallDir? (y/N)"
         if ($removeFiles -match "^[yY]") {
