@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import atexit
+import base64
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -489,46 +490,56 @@ def _run_windows_updates_worker(runtime_status: RuntimeStatus | None) -> None:
             return
 
         logger.info("Starting on-demand Windows Update installation...")
-        ps_script = (
-            "$ErrorActionPreference = 'Stop'; "
-            "$sysInfo = New-Object -ComObject Microsoft.Update.SystemInfo; "
-            "$session = New-Object -ComObject Microsoft.Update.Session; "
-            "$searcher = $session.CreateUpdateSearcher(); "
-            "$searchResult = $searcher.Search(\"IsInstalled=0 and Type='Software' and IsHidden=0\"); "
-            "$toDownload = New-Object -ComObject Microsoft.Update.UpdateColl; "
-            "$toInstall = New-Object -ComObject Microsoft.Update.UpdateColl; "
-            "foreach ($u in $searchResult.Updates) { "
-            "  if ($u.InstallationBehavior.CanRequestUserInput) { continue } "
-            "  if (-not $u.EulaAccepted) { $u.AcceptEula() } "
-            "  if (-not $u.IsDownloaded) { [void]$toDownload.Add($u) } "
-            "  [void]$toInstall.Add($u) "
-            "} "
-            "if ($toDownload.Count -gt 0) { "
-            "  $downloader = $session.CreateUpdateDownloader(); "
-            "  $downloader.Updates = $toDownload; "
-            "  [void]$downloader.Download() "
-            "} "
-            "$ready = New-Object -ComObject Microsoft.Update.UpdateColl; "
-            "foreach ($u in $toInstall) { if ($u.IsDownloaded) { [void]$ready.Add($u) } } "
-            "$installedCount = 0; "
-            "$rebootRequired = [bool]$sysInfo.RebootRequired; "
-            "$resultCode = 0; "
-            "if ($ready.Count -gt 0) { "
-            "  $installer = $session.CreateUpdateInstaller(); "
-            "  $installer.Updates = $ready; "
-            "  $installer.AllowSourcePrompts = $false; "
-            "  $res = $installer.Install(); "
-            "  $resultCode = [int]$res.ResultCode; "
-            "  $rebootRequired = $rebootRequired -or [bool]$res.RebootRequired; "
-            "  for ($i = 0; $i -lt $ready.Count; $i++) { "
-            "    if ($res.GetUpdateResult($i).ResultCode -eq 2) { $installedCount++ } "
-            "  } "
-            "} "
-            "Write-Output ('FOUND=' + $searchResult.Updates.Count); "
-            "Write-Output ('INSTALLED=' + $installedCount); "
-            "Write-Output ('RESULT_CODE=' + $resultCode); "
-            "Write-Output ('REBOOT_REQUIRED=' + $rebootRequired.ToString().ToLower())"
+        ps_script = "\n".join(
+            [
+                "$ErrorActionPreference = 'Stop'",
+                "$sysInfo = New-Object -ComObject Microsoft.Update.SystemInfo",
+                "$session = New-Object -ComObject Microsoft.Update.Session",
+                "$searcher = $session.CreateUpdateSearcher()",
+                "$searchResult = $searcher.Search(\"IsInstalled=0 and Type='Software' and IsHidden=0\")",
+                "$toDownload = New-Object -ComObject Microsoft.Update.UpdateColl",
+                "$toInstall = New-Object -ComObject Microsoft.Update.UpdateColl",
+                "$skippedInteractive = 0",
+                "foreach ($u in $searchResult.Updates) {",
+                "    if ($u.InstallationBehavior.CanRequestUserInput) { $skippedInteractive++; continue }",
+                "    if (-not $u.EulaAccepted) { $u.AcceptEula() }",
+                "    if (-not $u.IsDownloaded) { [void]$toDownload.Add($u) }",
+                "    [void]$toInstall.Add($u)",
+                "}",
+                "if ($toDownload.Count -gt 0) {",
+                "    $downloader = $session.CreateUpdateDownloader()",
+                "    $downloader.Updates = $toDownload",
+                "    [void]$downloader.Download()",
+                "}",
+                "$ready = New-Object -ComObject Microsoft.Update.UpdateColl",
+                "foreach ($u in $toInstall) {",
+                "    if ($u.IsDownloaded) { [void]$ready.Add($u) }",
+                "}",
+                "$installedCount = 0",
+                "$rebootRequired = [bool]$sysInfo.RebootRequired "
+                "-or (Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired') "
+                "-or (Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending')",
+                "$resultCode = 0",
+                "if ($ready.Count -gt 0) {",
+                "    $installer = $session.CreateUpdateInstaller()",
+                "    $installer.Updates = $ready",
+                "    $installer.AllowSourcePrompts = $false",
+                "    $res = $installer.Install()",
+                "    $resultCode = [int]$res.ResultCode",
+                "    $rebootRequired = $rebootRequired -or [bool]$res.RebootRequired",
+                "    for ($i = 0; $i -lt $ready.Count; $i++) {",
+                "        if ($res.GetUpdateResult($i).ResultCode -eq 2) { $installedCount++ }",
+                "    }",
+                "}",
+                "Write-Output ('FOUND=' + $searchResult.Updates.Count)",
+                "Write-Output ('SKIPPED_INTERACTIVE=' + $skippedInteractive)",
+                "Write-Output ('READY=' + $ready.Count)",
+                "Write-Output ('INSTALLED=' + $installedCount)",
+                "Write-Output ('RESULT_CODE=' + $resultCode)",
+                "Write-Output ('REBOOT_REQUIRED=' + $rebootRequired.ToString().ToLower())",
+            ]
         )
+        encoded_cmd = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
 
         proc = subprocess.run(
             [
@@ -537,8 +548,8 @@ def _run_windows_updates_worker(runtime_status: RuntimeStatus | None) -> None:
                 "-NonInteractive",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-Command",
-                ps_script,
+                "-EncodedCommand",
+                encoded_cmd,
             ],
             capture_output=True,
             text=True,
@@ -561,13 +572,17 @@ def _run_windows_updates_worker(runtime_status: RuntimeStatus | None) -> None:
                 kv[k.strip()] = v.strip()
 
         found = kv.get("FOUND", "0")
+        skipped_interactive = kv.get("SKIPPED_INTERACTIVE", "0")
+        ready = kv.get("READY", "0")
         installed = kv.get("INSTALLED", "0")
         result_code = kv.get("RESULT_CODE", "0")
         reboot_required = kv.get("REBOOT_REQUIRED", "false").lower() == "true"
 
         logger.info(
-            "Windows Update finished: found=%s installed=%s result_code=%s reboot_required=%s",
+            "Windows Update finished: found=%s skipped_interactive=%s ready=%s installed=%s result_code=%s reboot_required=%s",
             found,
+            skipped_interactive,
+            ready,
             installed,
             result_code,
             reboot_required,
